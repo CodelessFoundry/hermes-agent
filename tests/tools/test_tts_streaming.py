@@ -6,12 +6,14 @@ synth path are all mocked. Covers the registry/resolver, provider availability,
 the chunked-streamer playback path, and the universal per-sentence sync fallback.
 """
 
+import inspect
 import os
 import queue
 import sys
 import tempfile
 import threading
 import time
+import types
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -971,3 +973,217 @@ def test_sync_pipeline_cleans_temp_files(monkeypatch):
     assert created, "expected temp files to be created via mkstemp"
     leftovers = [p for p in created if os.path.exists(p)]
     assert not leftovers, f"temp files not cleaned: {leftovers}"
+
+
+# ── ElevenLabs realtime WebSocket transport ──────────────────────────────
+# The harness shipped ElevenLabs as chunked HTTP even though the SDK has always
+# exposed text_to_speech.convert_realtime. Chunked HTTP pays a full request round
+# trip before the first audio byte; on the neighbouring edge-tts path that round
+# trip measured ~456ms of a 657ms stage. These tests pin the socket being used,
+# the fallback boundary, and the exact kwargs — a wrong kwarg here degrades
+# silently to REST latency, which is the failure the card exists to prevent.
+
+
+class _FakeELClient:
+    """Stands in for elevenlabs.client.ElevenLabs; records what each path was called with."""
+
+    def __init__(self, ws=None, rest=None, has_realtime=True, calls=None):
+        self.calls = calls if calls is not None else []
+        outer = self
+
+        class _TTS:
+            def convert(self, **kwargs):
+                outer.calls.append(("rest", kwargs))
+                if isinstance(rest, Exception):
+                    raise rest
+                yield from (rest if rest is not None else [b"\x02\x00"])
+
+            def convert_realtime(self, **kwargs):
+                outer.calls.append(("ws", kwargs))
+                if isinstance(ws, Exception):
+                    raise ws
+                yield from (ws if ws is not None else [b"\x01\x00"])
+
+        tts = _TTS()
+        if not has_realtime:
+            del type(tts).convert_realtime
+        self.text_to_speech = tts
+
+
+def _el_streamer(monkeypatch, section, **client_kwargs):
+    """Build an ElevenLabsStreamer whose _client() returns a fake, and return (streamer, calls)."""
+    calls = []
+    streamer = ts.ElevenLabsStreamer({"provider": "elevenlabs", "elevenlabs": section}, section)
+    monkeypatch.setattr(
+        ts.ElevenLabsStreamer, "_client",
+        lambda self: _FakeELClient(calls=calls, **client_kwargs))
+    return streamer, calls
+
+
+def test_elevenlabs_defaults_to_the_realtime_websocket(monkeypatch):
+    """Default (no streaming_transport set) must take the socket, not chunked HTTP."""
+    streamer, calls = _el_streamer(monkeypatch, {})
+    assert list(streamer.stream("Hello there.")) == [b"\x01\x00"]
+    assert [c[0] for c in calls] == ["ws"]
+
+
+def test_elevenlabs_websocket_sends_explicit_model_and_pcm_format(monkeypatch):
+    """model_id/output_format must be explicit.
+
+    SDK 1.59.0 formats convert_realtime's kwargs straight into the socket URL, so an
+    omitted model_id lands as the literal string 'Ellipsis' (the OMIT sentinel) in the
+    query — a live-only failure no offline import test would catch. text must be an
+    iterator of str, which is the whole point of the streaming input API.
+    """
+    section = {"voice_id": "VOICE123", "streaming_model_id": "eleven_flash_v2_5"}
+    streamer, calls = _el_streamer(monkeypatch, section)
+    list(streamer.stream("Hello there."))
+
+    kind, kwargs = calls[0]
+    assert kind == "ws"
+    assert kwargs["voice_id"] == "VOICE123"
+    assert kwargs["model_id"] == "eleven_flash_v2_5"
+    assert kwargs["output_format"] == "pcm_24000"
+    assert list(kwargs["text"]) == ["Hello there."]
+
+
+def test_elevenlabs_falls_back_to_rest_when_socket_fails_before_audio(monkeypatch):
+    streamer, calls = _el_streamer(monkeypatch, {}, ws=RuntimeError("handshake 401"))
+    assert list(streamer.stream("Hello there.")) == [b"\x02\x00"]
+    assert [c[0] for c in calls] == ["ws", "rest"]
+
+
+def test_elevenlabs_falls_back_when_sdk_lacks_convert_realtime(monkeypatch):
+    """An older/trimmed SDK must degrade to REST rather than breaking speech outright."""
+    streamer, calls = _el_streamer(monkeypatch, {}, has_realtime=False)
+    assert list(streamer.stream("Hello there.")) == [b"\x02\x00"]
+    assert [c[0] for c in calls] == ["rest"]
+
+
+def test_elevenlabs_does_not_replay_audio_already_spoken(monkeypatch):
+    """Mid-stream failure must NOT restart over REST — the listener already heard chunk one.
+
+    Falling back after audio has been emitted would re-speak the start of the sentence,
+    which is worse than the error.
+    """
+    def _die_after_one():
+        yield b"\x01\x00"
+        raise RuntimeError("socket dropped mid-sentence")
+
+    streamer, calls = _el_streamer(monkeypatch, {}, ws=None)
+    monkeypatch.setattr(ts.ElevenLabsStreamer, "_stream_websocket",
+                        lambda self, text: _die_after_one())
+    out = []
+    with pytest.raises(RuntimeError):
+        for chunk in streamer.stream("Hello there."):
+            out.append(chunk)
+    assert out == [b"\x01\x00"]
+    assert [c[0] for c in calls] == []  # REST never attempted
+
+
+def test_elevenlabs_transport_rest_pins_the_http_path(monkeypatch):
+    """Explicit opt-out for anyone who needs the old behaviour back."""
+    streamer, calls = _el_streamer(monkeypatch, {"streaming_transport": "rest"})
+    assert list(streamer.stream("Hello there.")) == [b"\x02\x00"]
+    assert [c[0] for c in calls] == ["rest"]
+
+
+def test_elevenlabs_transport_websocket_surfaces_errors(monkeypatch):
+    """Pinned websocket must not silently degrade to REST latency."""
+    streamer, calls = _el_streamer(
+        monkeypatch, {"streaming_transport": "websocket"}, ws=RuntimeError("handshake 401"))
+    with pytest.raises(RuntimeError):
+        list(streamer.stream("Hello there."))
+    assert [c[0] for c in calls] == ["ws"]
+
+
+def test_elevenlabs_websocket_output_is_byte_capped(monkeypatch):
+    monkeypatch.setattr(ts, "_STREAM_SENTENCE_BYTE_CAP", 100)
+    streamer, _ = _el_streamer(monkeypatch, {}, ws=[b"\x00" * 64, b"\x00" * 64, b"\x00" * 64])
+    assert sum(len(c) for c in streamer.stream("Hello there.")) <= 100
+
+
+# ── The OMIT sentinel trap ───────────────────────────────────────────────
+# The ElevenLabs SDK is Fern-generated and its OMIT sentinel is literally
+# `Ellipsis`, not a private marker class. Leaving any OMIT-defaulted kwarg unset
+# fails ONLY against the live endpoint, so the tests above — which assert on
+# kwargs handed to a fake — cannot see it. These two do.
+
+
+class _OmitStrictTTS:
+    """Reproduces SDK 1.59.0's convert_realtime defaults *and* its argument handling.
+
+    The two lines copied verbatim from elevenlabs/realtime_tts.py are the point of
+    this fake; a fake that merely records kwargs (as _FakeELClient does) proves the
+    caller said something, not that the SDK can survive hearing it.
+    """
+
+    def __init__(self, calls):
+        self.calls = calls
+
+    def convert_realtime(self, voice_id, *, text, model_id=...,
+                         output_format="mp3_44100_128", voice_settings=...,
+                         request_options=None):
+        self.calls.append(("ws", {"voice_id": voice_id, "model_id": model_id,
+                                  "output_format": output_format,
+                                  "voice_settings": voice_settings}))
+        # realtime_tts.py:96 — kwargs are formatted straight into the socket URL.
+        url = (f"wss://api.elevenlabs.io/v1/text-to-speech/{voice_id}/stream-input"
+               f"?model_id={model_id}&output_format={output_format}")
+        # realtime_tts.py:112 — Ellipsis is TRUTHY, so an omitted value reaches .dict().
+        _ = voice_settings.dict() if voice_settings else None
+        assert "Ellipsis" not in url, f"OMIT sentinel leaked into the socket URL: {url}"
+        list(text)
+        yield b"\x01\x00"
+
+    def convert(self, **kwargs):
+        self.calls.append(("rest", kwargs))
+        yield b"\x02\x00"
+
+
+def test_elevenlabs_websocket_survives_the_sdk_omit_guard(monkeypatch):
+    """Calling the real SDK's argument handling must not raise before the socket opens.
+
+    Observed live: 6/6 runs died with `AttributeError: 'ellipsis' object has no
+    attribute 'dict'` because voice_settings was left at OMIT. `auto` transport then
+    swallowed it and fell back to REST, so the socket silently never ran — the exact
+    failure mode this card exists to prevent. Pinned transport is used here so the
+    fallback cannot mask a regression.
+    """
+    calls = []
+    streamer = ts.ElevenLabsStreamer(
+        {"provider": "elevenlabs"}, {"streaming_transport": "websocket"})
+    monkeypatch.setattr(ts.ElevenLabsStreamer, "_client",
+                        lambda self: types.SimpleNamespace(text_to_speech=_OmitStrictTTS(calls)))
+
+    assert list(streamer.stream("Hello there.")) == [b"\x01\x00"]
+    assert [c[0] for c in calls] == ["ws"]
+    assert calls[0][1]["voice_settings"] is None
+
+
+def test_elevenlabs_websocket_passes_every_omit_defaulted_arg(monkeypatch):
+    """Generic guard: no parameter of the INSTALLED SDK may be left at its OMIT default.
+
+    Written against inspect.signature rather than a hardcoded list so that a future SDK
+    version adding another Ellipsis-defaulted argument fails here, at import cost, instead
+    of in a live phone call. Skips if the SDK is not installed.
+    """
+    pytest.importorskip("elevenlabs")
+    from elevenlabs.realtime_tts import RealtimeTextToSpeechClient
+
+    sig = inspect.signature(RealtimeTextToSpeechClient.convert_realtime)
+    omit_params = {name for name, p in sig.parameters.items()
+                   if p.default is Ellipsis}
+    if not omit_params:  # a saner future SDK
+        pytest.skip("installed SDK has no Ellipsis-defaulted parameters")
+
+    streamer, calls = _el_streamer(monkeypatch, {})
+    list(streamer.stream("Hello there."))
+    _, sent = calls[0]
+
+    missing = omit_params - set(sent)
+    assert not missing, (
+        f"convert_realtime kwargs left at the OMIT sentinel: {sorted(missing)}. "
+        "Ellipsis is truthy and gets str()'d into the socket URL; every OMIT-defaulted "
+        "argument must be passed explicitly.")
+    assert Ellipsis not in sent.values()

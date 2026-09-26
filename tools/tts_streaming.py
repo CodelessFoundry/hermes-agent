@@ -171,25 +171,93 @@ def _capped(chunks: Iterator[bytes], label: str) -> Iterator[bytes]:
 
 @register("elevenlabs")
 class ElevenLabsStreamer(StreamingTTSProvider):
-    """ElevenLabs chunked HTTP → pcm_24000 (the original reference path)."""
+    """ElevenLabs → pcm_24000 over the realtime **WebSocket**, falling back to chunked HTTP.
+
+    ``tts.elevenlabs.streaming_transport``: ``auto`` (default — WebSocket, REST on failure),
+    ``websocket`` (pin the socket; errors surface) or ``rest`` (the pre-existing chunked-HTTP path).
+
+    Why the socket matters: chunked HTTP pays a full request round trip before the first audio byte.
+    Measured on the neighbouring edge-tts path, time-to-first-byte from the provider's network was
+    ~456ms of a 657ms stage — a cost no local decode change can touch. The realtime socket keeps the
+    connection open and streams audio as the model emits it, which is the only lever on that number.
+
+    Fallback is deliberately **pre-first-byte only**. Once a WebSocket chunk has been yielded the
+    sentence is partly spoken, and restarting it over REST would replay audio the listener already
+    heard; past that point the error propagates instead.
+    """
 
     @staticmethod
     def available() -> bool:
         return bool(_resolve_key("ELEVENLABS_API_KEY", "elevenlabs"))
 
-    def stream(self, text: str) -> Iterator[bytes]:
+    def _client(self):
         from tools.tts_tool import _import_elevenlabs
+        from tools.tts_tool_providers import _elevenlabs_environment_kwargs
+        return _import_elevenlabs()(
+            api_key=_resolve_key("ELEVENLABS_API_KEY", "elevenlabs"),
+            **_elevenlabs_environment_kwargs(self.section))
+
+    def _voice_and_model(self) -> tuple[str, str]:
         from tools.tts_tool_providers import (
-            DEFAULT_ELEVENLABS_STREAMING_MODEL_ID, DEFAULT_ELEVENLABS_VOICE_ID, _elevenlabs_environment_kwargs,
+            DEFAULT_ELEVENLABS_STREAMING_MODEL_ID, DEFAULT_ELEVENLABS_VOICE_ID)
+        return (
+            self.section.get("voice_id", DEFAULT_ELEVENLABS_VOICE_ID),
+            self.section.get("streaming_model_id",
+                             self.section.get("model_id", DEFAULT_ELEVENLABS_STREAMING_MODEL_ID)),
         )
-        client = _import_elevenlabs()(
-            api_key=_resolve_key("ELEVENLABS_API_KEY", "elevenlabs"), **_elevenlabs_environment_kwargs(self.section),
-        )
-        yield from client.text_to_speech.convert(
-            text=text, voice_id=self.section.get("voice_id", DEFAULT_ELEVENLABS_VOICE_ID),
-            model_id=self.section.get("streaming_model_id",
-                                      self.section.get("model_id", DEFAULT_ELEVENLABS_STREAMING_MODEL_ID)),
-            output_format="pcm_24000")
+
+    def stream(self, text: str) -> Iterator[bytes]:
+        transport = str(self.section.get("streaming_transport") or "auto").lower().strip()
+        if transport in ("websocket", "ws", "auto"):
+            produced = False
+            try:
+                for chunk in self._stream_websocket(text):
+                    produced = True
+                    yield chunk
+                return
+            except Exception as exc:  # GeneratorExit is BaseException — never swallowed here
+                if produced or transport != "auto":
+                    raise
+                logger.warning("ElevenLabs realtime WebSocket failed before first audio "
+                               "(%s: %s); falling back to chunked HTTP", type(exc).__name__, exc)
+        yield from self._stream_rest(text)
+
+    def _stream_websocket(self, text: str) -> Iterator[bytes]:
+        """``text_to_speech.convert_realtime`` → base64 PCM frames off ``/stream-input``.
+
+        Present on ``client.text_to_speech`` in both the pinned 1.59.0 and current 2.x SDKs
+        (``client.ElevenLabs`` swaps in ``RealtimeTextToSpeechClient`` over the base client).
+
+        **Every OMIT-defaulted argument is passed explicitly.** This SDK is Fern-generated and
+        its ``OMIT`` sentinel is literally ``Ellipsis``, which breaks two different ways in
+        1.59.0 and neither shows up offline:
+
+        * ``model_id``/``output_format`` are formatted straight into the socket URL, so an
+          omitted value puts the literal string ``Ellipsis`` in the query.
+        * ``voice_settings`` is guarded by ``voice_settings.dict() if voice_settings else None``
+          — and ``Ellipsis`` is *truthy*, so the guard passes and ``.dict()`` raises
+          ``AttributeError`` before the socket is even built. ``None`` is the only value that
+          takes the guard's else-branch.
+        """
+        client = self._client()
+        convert_realtime = getattr(client.text_to_speech, "convert_realtime", None)
+        if convert_realtime is None:
+            raise RuntimeError(
+                "ElevenLabs SDK exposes no text_to_speech.convert_realtime; "
+                "upgrade the 'elevenlabs' package to use the realtime WebSocket")
+        voice_id, model_id = self._voice_and_model()
+        yield from _capped(
+            convert_realtime(voice_id=voice_id, text=iter([text]), model_id=model_id,
+                             output_format="pcm_24000", voice_settings=None),
+            "ElevenLabs realtime WebSocket TTS")
+
+    def _stream_rest(self, text: str) -> Iterator[bytes]:
+        """Chunked HTTP → pcm_24000 (the original reference path, now the fallback)."""
+        voice_id, model_id = self._voice_and_model()
+        yield from _capped(
+            self._client().text_to_speech.convert(
+                text=text, voice_id=voice_id, model_id=model_id, output_format="pcm_24000"),
+            "ElevenLabs chunked HTTP TTS")
 
 
 def _openai_config_api_key() -> str:
