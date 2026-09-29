@@ -22,7 +22,7 @@ def _no_inherited_kanban_env(monkeypatch):
     monkeypatch.delenv("HERMES_KANBAN_GOAL_MODE", raising=False)
 
 
-def _run_non_quiet(monkeypatch, turn_result):
+def _run_non_quiet(monkeypatch, turn_result, *, credentials_rate_limited: bool = False):
     """Drive ``_run_single_query_mode`` down the non-quiet tail; return the exit code (None = fell through)."""
     monkeypatch.setattr(cli, "_should_seed_interactive", lambda *a, **k: False)
     monkeypatch.setattr(cli, "_collect_query_images", lambda q, i: (q, []))
@@ -33,9 +33,11 @@ def _run_non_quiet(monkeypatch, turn_result):
         _claim_active_session=lambda *a, **k: True,
         console=SimpleNamespace(print=lambda *a, **k: None),
         _show_security_advisories=lambda: None,
-        chat=lambda *a, **k: "response",
+        # chat() really returns None when its own credential gate refuses.
+        chat=lambda *a, **k: None if turn_result is None else "response",
         _print_exit_summary=lambda **k: None,
         _last_turn_result=turn_result,
+        _credentials_rate_limited=credentials_rate_limited,
     )
     try:
         cli._run_single_query_mode(stub, "do the thing", None, False, True)
@@ -72,6 +74,43 @@ def test_dispatcher_spawned_worker_keeps_a_plain_failure_at_one(monkeypatch):
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_abc123")
     assert _run_non_quiet(monkeypatch, {"failed": True, "failure_reason": "some_unknown_reason"}) == 1
     assert _run_non_quiet(monkeypatch, {"failed": True}) == 1
+
+
+def test_q_lane_worker_signals_a_quota_wall_that_left_no_turn_result(monkeypatch):
+    """The lane Kanban workers actually run (``chat -q``) must signal a quota wall too.
+
+    A worker that burns its model's quota mid-run gets the credential benched by the
+    retry loop; its NEXT turn is refused by ``cli.chat()``'s own credential gate, which
+    returns None WITHOUT recording a turn result. ``_last_turn_result`` is therefore None
+    on exactly the path a 429 takes. This lane used to pass no ``credentials_rate_limited``
+    flag at all, so it returned 1 and the dispatcher booked a provider outage as the task's
+    own failure — three cards were abandoned as ``gave_up`` this way (2026-09-26 23:18).
+    """
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_abc123")
+    assert _run_non_quiet(monkeypatch, None, credentials_rate_limited=True) == KANBAN_RATE_LIMIT_EXIT_CODE
+
+
+def test_q_lane_quota_flag_never_masks_a_real_failure(monkeypatch):
+    """Negative control for the test above — the fix must not make everything look transient.
+
+    A run that produced a real FAILED turn keeps exit 1 even with the flag set, and a
+    genuine credential failure (no quota) keeps exit 1 with no turn result. A person's
+    run (no ``HERMES_KANBAN_TASK``) keeps 1 either way: there is no dispatcher to signal.
+    """
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_abc123")
+    # A real failed turn wins over a stale flag: the contract consults the flag only
+    # when there is no result dict at all.
+    assert _run_non_quiet(
+        monkeypatch, {"failed": True, "failure_reason": "tool_error"},
+        credentials_rate_limited=True) == 1
+    # Credentials genuinely broken (revoked key, not a quota wall) still counts as a failure.
+    assert _run_non_quiet(monkeypatch, None, credentials_rate_limited=False) == 1
+    # A successful turn is unaffected.
+    assert _run_non_quiet(
+        monkeypatch, {"completed": True, "final_response": "done"},
+        credentials_rate_limited=True) == 0
+    monkeypatch.delenv("HERMES_KANBAN_TASK")
+    assert _run_non_quiet(monkeypatch, None, credentials_rate_limited=True) == 1
 
 
 @pytest.mark.parametrize(

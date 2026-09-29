@@ -511,6 +511,16 @@ def _run_single_query_mode(cli, query, image, quiet, oneshot, stream_json: bool 
         cli._print_exit_summary(clear_screen=False)
         # Same exit contract as `-Q`: scripts and the Kanban dispatcher read the outcome from
         # the exit code. This path used to fall through to an implicit 0 for every outcome.
-        exit_single_query(_single_query_exit_code(cli._last_turn_result))
+        #
+        # `credentials_rate_limited` must be passed here too. `cli.chat()` returns None at its
+        # own credential gate (cli_chat_turn_mixin: `if not self._ensure_runtime_credentials()`)
+        # WITHOUT ever recording a turn result, so `_last_turn_result` is None on exactly the
+        # path a quota wall takes: the worker's first turn burns the model's quota, the retry
+        # loop benches it, and the NEXT turn's credential resolve finds no token for that model.
+        # Without the flag every such run exits 1 and the dispatcher counts a provider outage
+        # against `kanban.failure_limit` until the card is abandoned as `gave_up`.
+        exit_single_query(_single_query_exit_code(
+            cli._last_turn_result,
+            credentials_rate_limited=getattr(cli, "_credentials_rate_limited", False)))
     finally:
         _finalize_single_query(cli)
