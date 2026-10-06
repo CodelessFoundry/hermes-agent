@@ -100,6 +100,18 @@ def start_background_mcp_discovery(*, logger, thread_name: str) -> None:
                     return
             except Exception:
                 return
+            if not _has_configured_mcp_servers():
+                # Nothing was ever configured for this profile home, so there is no
+                # prior "exit" and nothing to retry -- just re-arm silently. Without
+                # this check, every zero-mcp-server profile (e.g. a profile that simply
+                # doesn't use MCP) logs this warning on every `chat -q` invocation,
+                # because oneshot calls start_background_mcp_discovery() a second time
+                # in-process (main.py startup, then oneshot.py's
+                # ensure_mcp_discovery_before_agent_build) and the second call always
+                # lands here with nothing connected (#mcp-zero-server-warning-noise).
+                _mcp_discovery_started.discard(home_key)
+                _mcp_discovery_thread.pop(home_key, None)
+                return
             logger.warning(
                 "Background MCP discovery previously exited with no connected "
                 "servers; retrying discovery thread"
