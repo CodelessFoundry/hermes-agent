@@ -30,9 +30,10 @@ from agent.redact import _is_secret_file_arg, redact_sensitive_text
 from tools.file_tools_paths import (
     _expand_tilde, _path_resolution_warning, _resolve_base_dir, _resolve_path_for_task)
 from tools.file_tools_write_guards import (
-    _READ_DEDUP_STATUS_MESSAGE, _check_approval_required_write, _check_binary_document_write,
+    _NO_HUMAN, _READ_DEDUP_STATUS_MESSAGE, _check_approval_required_write, _check_binary_document_write,
     _check_cross_profile_path, _check_protected_instruction_write, _check_sensitive_path,
-    _is_internal_file_tool_content, _stale_overwrite_blocker, _stale_write_refusal)
+    _is_internal_file_tool_content, _protected_instruction_reason, _stale_overwrite_blocker,
+    _stale_write_refusal)
 from tools.file_tools_read_tracking import (
     _bump_consecutive, _cap_read_tracker_data, _check_file_staleness, _check_not_found_cache,
     _file_metadata, _file_version,
@@ -779,6 +780,46 @@ def _write_precheck_error(paths: list[str], content_paths: list[str], task_id: s
             or _check_approval_required_write(paths, task_id))
 
 
+def _maybe_remediate_dead_end_guard(
+    precheck_err: str | None, paths: list[str], task_id: str, *,
+    content: str | None = None, old_string: str | None = None, new_string: str | None = None,
+    replace_all: bool = False, patch_body: str | None = None,
+) -> None:
+    """Decision 4 (t_68199b39): when the refusal is the protected-instruction
+    guard's fail-closed "no human" branch -- not the SSH-config guard, which
+    shares the same ``_NO_HUMAN`` string -- attach a ready-to-run remediation
+    script to the worker's own kanban card and block it visibly. Best-effort,
+    fire-and-forget: a failure here must never mask the real precheck error,
+    so every path through this function swallows its own exceptions.
+
+    This does NOT touch the guard's verdict or re-run anything. It only reacts
+    to a refusal that already happened, using the SAME information the model
+    already has (paths + the content it tried to write). See
+    ``~/.hermes/infra/policy/dead_end_remediation.py`` for why this cannot
+    become a board-reachable approval path.
+    """
+    if not precheck_err or _NO_HUMAN not in precheck_err:
+        return
+    # Re-derive independently of the error text: only the protected-instruction
+    # guard gets remediation. The SSH-config guard (_check_approval_required_write)
+    # formats the identical _NO_HUMAN marker into its own message, and that one is
+    # NOT decision 4's guard -- misattributing it would write a remediation script
+    # for the wrong failure.
+    try:
+        if not any(_protected_instruction_reason(p, task_id) for p in paths):
+            return
+        import sys as _sys
+        _policy_dir = os.path.expanduser("~/.hermes/infra/policy")
+        if _policy_dir not in _sys.path:
+            _sys.path.insert(0, _policy_dir)
+        from dead_end_remediation import remediate_dead_end
+        remediate_dead_end(
+            task_id=task_id, paths=paths, content=content, old_string=old_string,
+            new_string=new_string, replace_all=replace_all, patch_body=patch_body)
+    except Exception as exc:
+        logger.debug("dead-end-guard remediation skipped (non-fatal): %s", exc)
+
+
 def _edit_warnings(paths: list[str], path_to_resolved: dict, task_id: str) -> list[str]:
     """One pre-edit warning per path, in priority order: cross-agent registry
     (names the sibling subagent) > per-task staleness > workspace divergence
@@ -870,6 +911,7 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
                "Strip read_file line-number prefixes or reconstruct the intended "
                "file contents before writing.")
     if err:
+        _maybe_remediate_dead_end_guard(err, [path], task_id, content=content)
         return tool_error(err)
     try:
         # Resolution failure falls back to the legacy unlocked path (the write
@@ -964,6 +1006,12 @@ def patch_tool(mode: str = "replace", path: str = None, old_string: str = None,
         _content_write_paths += collected[1]
     precheck_err = _write_precheck_error(_paths_to_check, _content_write_paths, task_id, cross_profile)
     if precheck_err:
+        _maybe_remediate_dead_end_guard(
+            precheck_err, _paths_to_check, task_id,
+            old_string=old_string if mode == "replace" else None,
+            new_string=new_string if mode == "replace" else None,
+            replace_all=replace_all,
+            patch_body=patch if mode == "patch" else None)
         return tool_error(precheck_err)
     try:
         # Lock paths in sorted, deduplicated order so concurrent callers with

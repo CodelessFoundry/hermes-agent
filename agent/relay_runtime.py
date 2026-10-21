@@ -1061,10 +1061,23 @@ class RelaySessionCoordinator:
                 self._consume_deferred_close(lease)
 
     def _close_turn_scope(self, host: RelayRuntime, turn: RelayTurnContext, *, outcome: str) -> None:
-        """Pop the turn's logical LLM children, then the turn scope itself (LIFO)."""
+        """Pop the turn's logical LLM children, then the turn scope itself (LIFO).
+
+        ``allow_closing=True``: a turn (or a background-review fork sharing the parent's
+        session_id) closing its OWN already-open scope must never be fenced out just because
+        another thread's ``close_session()`` flipped ``session.closing`` first — that fence
+        exists to block NEW scope opens post-close, not to block a scope already on the stack
+        from popping. Without this, the turn's pop is rejected outright (never even attempted),
+        leaving its scope orphaned for the session close to force-drain, and the turn logs
+        "turn scope close failed: session is closing" while the session logs "drained N
+        orphaned scope(s)" — one race, two symptoms. See t_1c12e7e5 (regression after t_41c1e219,
+        which only narrowed the window for the review-fork case with a bounded await; this closes
+        the structural gate for every turn, review fork included).
+        """
         self._finish_logical_calls(turn, outcome=outcome)
         failure = host._close_scope_handle(
             turn.lease.session, turn.handle, output={"outcome": outcome}, failure_label="turn scope close failed",
+            allow_closing=True,
         )
         if failure:
             logger.warning("Hermes Relay turn finalization failed: %s", failure)
@@ -1129,6 +1142,14 @@ class RelaySessionCoordinator:
 
     @staticmethod
     def _finish_logical_calls(turn: RelayTurnContext, *, outcome: str) -> None:
+        """Pop the turn's logical-LLM-call children (LIFO, innermost first).
+
+        ``allow_closing=True`` for the same reason as ``_close_turn_scope``: these scopes are
+        nested UNDER the turn scope and must be allowed to pop even if a concurrent
+        ``close_session()`` already flipped ``session.closing`` — otherwise this pop is
+        rejected outright, the turn scope above it can never close cleanly either, and both
+        end up force-drained as orphans by the session's own close.
+        """
         lease = turn.lease
         host = lease.live_runtime()
         if host is None:
@@ -1140,7 +1161,7 @@ class RelaySessionCoordinator:
             _request_id, logical_handle = logical_calls[-1]
             failure = host._close_scope_handle(
                 lease.session, logical_handle, output={"outcome": outcome},
-                failure_label="logical LLM scope close failed",
+                failure_label="logical LLM scope close failed", allow_closing=True,
             )
             if failure is None:
                 logical_calls.pop()
