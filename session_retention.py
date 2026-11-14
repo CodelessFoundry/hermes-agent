@@ -265,6 +265,16 @@ def run_auto_prune_and_vacuum(
             result["freelist_ratio"] = ratio = admin.freelist_ratio()
             # VACUUM retires the store generation another writer still holds, which every agent
             # then refuses turns in: automatic maintenance only ever SKIPS while a holder exists.
+            # Startup-watchdog lease: vacuum_blockers() walks every PID's fd table on Linux
+            # (os.listdir + readlink/stat per fd) -- unbounded, near-zero CPU of its own, and its
+            # cost scales with whatever else the host is running, not with state.db size. It
+            # inherited no lease of its own (gap found in t_3643e8c8, hand-ported in t_27e05708
+            # after the holder-scan call site moved from hermes_state_maintenance.py into
+            # persistence/sqlite/admin's vacuum_blockers()): under sustained host CPU contention
+            # it can outlive the sweep step's lease above, and the watchdog then sees neither an
+            # active lease nor CPU progress on this thread and kills a startup that was still
+            # making legitimate progress.
+            report_startup_progress(900.0, phase="state_db_auto_vacuum_holder_scan")
             holders = admin.vacuum_blockers()
             if holders:
                 result["vacuum_skipped_holders"] = len(holders)
