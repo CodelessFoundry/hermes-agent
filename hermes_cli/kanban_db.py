@@ -1153,6 +1153,30 @@ def _normalize_task_skills(skills: Optional[Iterable[str]]) -> Optional[list[str
     return cleaned
 
 
+def _assignee_unresolved_reason(assignee: str) -> Optional[str]:
+    """None when ``assignee`` resolves to a live Hermes profile; else a short
+    reason string. Fails OPEN (returns None, i.e. "looks fine") when the
+    profiles module can't be imported — a missed warning beats a false one.
+    Local import avoids a cycle (``hermes_cli.profiles`` does not import
+    ``kanban_db``, but keeping the import lazy matches the same guard in
+    ``kanban_db_dispatch._profile_exists_fn`` and costs nothing at steady
+    state). NOTE: this only knows about Hermes profile lanes. A future
+    plugin-registered non-spawnable lane (see docs/kanban-worker-lanes.md
+    §"Adding an external CLI worker lane") must extend this check too, or
+    every task routed to it will be flagged as unresolved at creation.
+    """
+    try:
+        from hermes_cli.profiles import profile_exists
+    except Exception:
+        return None
+    try:
+        if profile_exists(assignee):
+            return None
+    except Exception:
+        return None
+    return f"'{assignee}' does not match any profile in `hermes profile list`"
+
+
 def create_task(
     conn: sqlite3.Connection, *, title: str, body: Optional[str] = None,
     assignee: Optional[str] = None, created_by: Optional[str] = None,
@@ -1318,6 +1342,17 @@ def create_task(
                             task_id,
                             "dependency_wait",
                             {"reason": "parent_not_done", "parent": gating[0]},
+                        )
+                # Surface a bad assignee the moment the task lands, not hours later when a
+                # stranded_in_ready diagnostic finally escalates (#4c4f70cb). Advisory only —
+                # creation still succeeds, since a plugin-registered non-spawnable lane is a
+                # legitimate (if not yet paved) assignee shape; see _assignee_unresolved_reason.
+                if assignee:
+                    unresolved_reason = _assignee_unresolved_reason(assignee)
+                    if unresolved_reason:
+                        _append_event(
+                            conn, task_id, "assignee_unresolved",
+                            {"assignee": assignee, "reason": unresolved_reason},
                         )
                 # ACK-edge: the originating channel hears a child BLOCK, not just the fan-in.
                 inherit_creator_origin(conn, task_id, creator_task_id, created_at=now)
