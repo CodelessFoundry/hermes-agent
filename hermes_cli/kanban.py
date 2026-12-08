@@ -389,6 +389,24 @@ def _cmd_create(args: argparse.Namespace) -> int:
             running, message = _check_dispatcher_presence()
             if not running and message:
                 print(f"\n⚠  {message}", file=sys.stderr)
+        # Immediate assignee sanity check — the same advisory create_task() already wrote as
+        # an `assignee_unresolved` event, surfaced here too so an interactive caller sees it
+        # without a separate `kanban show`. Non-fatal: a plugin-registered non-spawnable lane
+        # is a legitimate (if not yet paved) assignee shape, so this never blocks creation.
+        if task is not None and task.assignee:
+            try:
+                from hermes_cli.kanban_db import _assignee_unresolved_reason
+                unresolved_reason = _assignee_unresolved_reason(task.assignee)
+            except Exception:
+                unresolved_reason = None
+            if unresolved_reason:
+                print(
+                    f"\n⚠  assignee {unresolved_reason} — the dispatcher will leave this task "
+                    "on 'ready' instead of spawning it. Fix with `hermes kanban assign "
+                    f"{task_id} <profile>` or confirm the assignee is a registered "
+                    "non-spawnable lane.",
+                    file=sys.stderr,
+                )
     return 0
 
 
