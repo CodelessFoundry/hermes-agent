@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -1105,8 +1106,22 @@ class LocalEnvironment(BaseEnvironment):
             cmd_string = _prepend_shell_init(cmd_string, _resolve_shell_init_files())
         args = [bash, *(["-l"] if login else []), "-c", cmd_string]
         self._recover_cwd()
+        run_env = _make_run_env(self.env)
+        # A FOREGROUND terminal call is a direct child of whatever process runs this
+        # agent turn. Under the supervised gateway that is the gateway's OWN cgroup
+        # (MemoryMax=infinity) — an unscoped heavy command (an unscoped pytest run
+        # pulling in the browser_tool suite, 7 Dec 2026) can OOM the entire gateway,
+        # not just itself. Lazy import: tools.process_registry imports FROM this
+        # module at its own top level, so a module-level import here would be
+        # circular. See t_da64e345.
+        if not _IS_WINDOWS:
+            from tools.process_registry import foreground_subprocess_scope_argv, systemd_user_bus_env
+            args, systemd_unit = foreground_subprocess_scope_argv(
+                args, unit_suffix=f"fg-{uuid.uuid4().hex[:12]}")
+            if systemd_unit:
+                run_env = systemd_user_bus_env(run_env)
         proc = subprocess.Popen(
-            args, text=True, env=_make_run_env(self.env), encoding="utf-8", errors="replace",
+            args, text=True, env=run_env, encoding="utf-8", errors="replace",
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
             start_new_session=True, cwd=self.cwd,

@@ -119,7 +119,10 @@ _SYSTEMD_SCOPE_PROBE_TTL_SECONDS = 60.0
 _SYSTEMD_RUN_NO_EXPAND = True
 _MIN_WORKER_MEMORY_MAX_BYTES = 64 * 1024 * 1024
 _DEFAULT_WORKER_MEMORY_MAX_BYTES = 1024 * 1024 * 1024
-_WORKER_MEMORY_MAX_CAP_BYTES = 4 * 1024 * 1024 * 1024
+# ~6 GiB ceiling (approved t_da64e345, 8 Dec 2026 — "about 6G per runaway tool/test
+# process"). Still clamped below by half of physical RAM, so on a 12G box the real
+# bound stays ~5.5G; this constant only matters on boxes with >12G physical.
+_WORKER_MEMORY_MAX_CAP_BYTES = 6 * 1024 * 1024 * 1024
 
 
 def _worker_memory_max_bytes() -> int:
@@ -468,6 +471,32 @@ def restart_safe_gateway_child_argv(
     if scoped == command:
         return _degrade("systemd-run disappeared after the availability probe")
     return GatewayChildDispatch("scoped", scoped)
+
+
+def foreground_subprocess_scope_argv(argv: list[str], *, unit_suffix: str) -> tuple[list[str], str]:
+    """Wrap a FOREGROUND terminal-tool subprocess in its own ``systemd-run --user
+    --scope`` cgroup when we are the supervised gateway process, so an OOM in it
+    (e.g. an unscoped ``pytest`` run) kills only itself instead of systemd-oomd
+    picking the whole gateway cgroup (#70716 fixed this for BACKGROUND executors
+    via :meth:`ProcessRegistry._scope_argv`; foreground calls — ``LocalEnvironment.
+    _run_bash`` in ``tools/environments/local.py`` — never went through the
+    registry at all, so they kept spawning as bare children of the gateway's own
+    unbounded cgroup. Confirmed as the root cause of the 7 Dec 2026 gateway bounce,
+    kanban task t_da64e345.)
+
+    Returns ``(argv, unit_name)``; *unit_name* is ``\"\"`` when not wrapped (CLI/non
+    -gateway launch, or ``systemd-run`` unavailable) — same empty-string sentinel
+    :class:`ProcessSession.systemd_unit` uses, so callers can tell wrapped from
+    unwrapped without an ``Optional`` check. Fails open: never raises, on any
+    problem the caller gets the original *argv* back and runs unscoped exactly as
+    it did before this existed.
+    """
+    if not _IS_LINUX or not _is_supervised_gateway_process() or not _systemd_run_user_scope_available():
+        return argv, ""
+    scoped = _build_systemd_scope_argv(argv, unit_suffix=unit_suffix)
+    if scoped == argv:
+        return argv, ""
+    return scoped, f"hermes-worker-{unit_suffix}.scope"
 
 
 def _stop_systemd_unit(unit_name: str) -> bool:
