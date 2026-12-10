@@ -14,7 +14,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import signal
 import sqlite3
+import subprocess
 import time
 from contextlib import closing
 from datetime import datetime, timezone, UTC
@@ -153,6 +155,82 @@ def _suspected_oom(mem: dict[str, Any]) -> bool:
     )
 
 
+def _signal_name(signum: int) -> str:
+    """``SIGSEGV`` for ``11``, else ``signal 11``. Never raises."""
+    try:
+        return signal.Signals(signum).name
+    except ValueError:
+        return f"signal {signum}"
+
+
+# Module attribute (not a bare literal) so tests can point it at a tmp fixture instead of the
+# real /proc file; production always reads the live process's actual cgroup membership.
+_PROC_SELF_CGROUP = Path("/proc/self/cgroup")
+
+
+def _own_systemd_unit_name() -> Optional[str]:
+    """This process's systemd unit (e.g. ``hermes-gateway.service``) from its own cgroup
+    membership, same technique as ``shutdown_forensics.check_systemd_timing_alignment``.
+    ``None`` when not under systemd or undeterminable. Never raises."""
+    try:
+        with open(_PROC_SELF_CGROUP, encoding="utf-8") as fh:
+            for line in fh:
+                parts = reversed(line.strip().split("/"))
+                unit_name = next((p for p in parts if p.endswith(".service")), None)
+                if unit_name:
+                    return unit_name
+    except OSError:
+        pass
+    return None
+
+
+def _systemd_exit_reason() -> Optional[dict[str, Any]]:
+    """Best-effort REAL termination reason straight from systemd: ``Result`` /
+    ``ExecMainCode`` / ``ExecMainStatus`` for the unit that owns this process.
+
+    Racy by nature, not a defect: systemd only overwrites these three properties on the unit's
+    NEXT ``ExecMain`` exit, so right after a restart they still describe the life that just died
+    — which is exactly when :func:`record_startup` calls this. But they are overwritten again by
+    the NEXT exit (a later clean stop, or another quick crash before this runs), so this is "what
+    systemd currently remembers", not an immutable record pinned to one sentinel. Linux/systemd
+    only; returns ``None`` off-systemd, non-Linux, or on any failure — never raises.
+    """
+    if not os.environ.get("INVOCATION_ID"):
+        return None  # not running under systemd (or at least not directly)
+    unit_name = _own_systemd_unit_name()
+    if not unit_name:
+        return None
+    try:
+        proc = subprocess.run(
+            ["systemctl", "--user", "show", unit_name,
+             "--property=Result", "--property=ExecMainCode", "--property=ExecMainStatus"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=2.0, check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if proc.returncode != 0:
+        return None
+    fields = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
+    sd_result, code = fields.get("Result"), fields.get("ExecMainCode")
+    try:
+        status = int(fields["ExecMainStatus"]) if fields.get("ExecMainStatus") else None
+    except ValueError:
+        status = None
+    classification: Optional[str] = None
+    if sd_result == "oom-kill":
+        classification = "systemd-confirmed OOM kill (cgroup OOM killer fired on this unit)"
+    elif code == "dumped" and status:
+        classification = f"core-dump ({_signal_name(status)}, status={status})"
+    elif code == "killed" and status:
+        classification = f"killed by {_signal_name(status)} (no core dump)"
+    elif sd_result and sd_result != "success":
+        classification = f"systemd result={sd_result} exec_main_code={code} exec_main_status={status}"
+    if classification is None:
+        return None  # nothing systemd remembers beats the generic enumeration
+    return {"unit": unit_name, "systemd_result": sd_result, "exec_main_code": code,
+            "exec_main_status": status, "classification": classification}
+
+
 def detect_unclean_exit(home: Optional[Path] = None) -> Optional[dict[str, Any]]:
     """Evidence dict when the previous life died uncleanly, else ``None``. Read-only."""
     sentinel = _read_json(get_lifecycle_sentinel_path(home))
@@ -178,6 +256,8 @@ def detect_unclean_exit(home: Optional[Path] = None) -> Optional[dict[str, Any]]
         evidence["last_heartbeat_mem"] = mem
         if _suspected_oom(mem):
             evidence["suspected_oom"] = True
+    if (systemd_info := _systemd_exit_reason()) is not None:
+        evidence["systemd_exit_reason"] = systemd_info
     return evidence
 
 
@@ -299,12 +379,20 @@ def _report_unclean_exit(evidence: dict[str, Any], home: Optional[Path], *, defe
                 verdict,
             )
     _append_exit_diag({"ts": _now_iso(), "tag": "gateway.previous_unclean_exit", "pid": os.getpid(), **evidence}, home)
+    systemd_info = evidence.get("systemd_exit_reason")
+    cause = systemd_info.get("classification") if isinstance(systemd_info, dict) else None
+    # Fall back to the generic enumeration only when systemd has nothing left to say (unit
+    # already overwritten by a later clean cycle, not running under systemd, etc).
+    cause_text = cause or (
+        "generic unclean-exit enumeration, real cause undetermined — SIGKILL / OOM / VM death, or a "
+        "process kill issued by the agent or one of its descendants, e.g. a pkill/taskkill of the host "
+        "interpreter image; see #113667"
+    )
     logger.warning(
-        "Previous gateway life (pid=%s, started_at=%s) exited UNCLEANLY (no exit path ran — SIGKILL / OOM / "
-        "VM death, or a process kill issued by the agent or one of its descendants, e.g. a pkill/taskkill of "
-        "the host interpreter image; see #113667). last_heartbeat_at=%s last_mem=%s suspected_oom=%s",
-        evidence.get("prior_pid"), evidence.get("prior_started_at"), evidence.get("last_heartbeat_at"),
-        evidence.get("last_heartbeat_mem"), evidence.get("suspected_oom", False),
+        "Previous gateway life (pid=%s, started_at=%s) exited UNCLEANLY (no exit path ran — %s). "
+        "last_heartbeat_at=%s last_mem=%s suspected_oom=%s",
+        evidence.get("prior_pid"), evidence.get("prior_started_at"), cause_text,
+        evidence.get("last_heartbeat_at"), evidence.get("last_heartbeat_mem"), evidence.get("suspected_oom", False),
     )
 
 
