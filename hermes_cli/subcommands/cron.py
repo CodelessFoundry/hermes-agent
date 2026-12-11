@@ -151,10 +151,20 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
     cron_edit.add_argument("--interpreter",
         help="Absolute or ~ path to a Python for a .py script / monitor script. "
             "Pass empty string to clear (back to Hermes' Python).")
+    cron_edit.add_argument("--paused-reason", dest="paused_reason",
+        help="Set or correct the auditable reason recorded for why this job is paused. "
+            "Does not change enabled state, schedule, or paused_at — use `cron pause`/"
+            "`cron resume` for that. Use this to backfill a reason on a job paused "
+            "before --reason existed, or to fix a wrong one.")
 
     # lifecycle actions
     cron_pause = cron_subparsers.add_parser("pause", help="Pause a scheduled job")
     cron_pause.add_argument("job_id", help="Job ID to pause")
+    cron_pause.add_argument("--reason",
+        help="Auditable reason recorded on the job — shown by `cron list`/`cron show` "
+            "and read by the daily-domain-audit's cron-job-disabled check, which treats "
+            "a documented pause as accepted rather than drift. Strongly recommended: "
+            "an undocumented pause is indistinguishable from an unexplained break.")
 
     cron_resume = cron_subparsers.add_parser("resume", help="Resume a paused job")
     cron_resume.add_argument("job_id", help="Job ID to resume")

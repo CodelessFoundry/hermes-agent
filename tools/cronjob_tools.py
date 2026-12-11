@@ -945,6 +945,10 @@ def _action_update(job: dict[str, Any], a: dict[str, Any]) -> str:
         error = step(job, a, updates)
         if error:
             return tool_error(error, success=False)
+    if a["paused_reason"] is not None:
+        # Backfill/correct the audit trail on an already-paused job without touching
+        # enabled/state/paused_at — those are pause/resume's job, not update's.
+        updates["paused_reason"] = a["paused_reason"]
     if not updates:
         return tool_error("No updates provided.", success=False)
     updated = update_job(job["id"], updates)
@@ -1064,7 +1068,8 @@ Jobs run in a fresh session with no current-chat context, so prompts must be sel
         "type": "object",
         "properties": {
             "paused": {"type": "boolean", "description": "Create only: persist disabled atomically. Resume to schedule; explicit run remains available. Default false."},
-            "paused_reason": {"type": "string", "description": "Create only: auditable reason; requires paused=true."},
+            "paused_reason": {"type": "string", "description": "Create: auditable reason; requires paused=true. Update: backfill or correct the reason on a job that is ALREADY paused (does not itself pause/resume — use action='pause'/'resume' for that)."},
+            "reason": {"type": "string", "description": "Pause only: auditable reason recorded on the job (visible in `cron list`/`cron show`, read by the daily-domain-audit's cron-job-disabled check, which treats a documented pause as accepted rather than drift). Always set this when pausing anything other than your own scratch job — an undocumented pause reads as unexplained breakage to every later reader."},
             "action": {
                 "type": "string",
                 "description": "One of: create, list, update, pause, resume, remove, run. When action=create, the 'schedule' and 'prompt' fields are REQUIRED."
