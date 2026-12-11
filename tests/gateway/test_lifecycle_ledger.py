@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from gateway import lifecycle_ledger
 from gateway.lifecycle_ledger import (
     detect_unclean_exit,
     get_lifecycle_sentinel_path,
@@ -24,6 +25,15 @@ from gateway.lifecycle_ledger import (
     record_startup,
     sample_memory,
 )
+
+
+class _FakeCompletedProcess:
+    """Minimal stand-in for ``subprocess.CompletedProcess`` — only the two attributes
+    ``_systemd_exit_reason`` reads."""
+
+    def __init__(self, returncode: int, stdout: str) -> None:
+        self.returncode = returncode
+        self.stdout = stdout
 
 
 # ---------------------------------------------------------------------------
@@ -216,6 +226,118 @@ def test_prior_exit_label_survives_corrupt_sentinel(tmp_path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("garbage", encoding="utf-8")
     assert read_prior_exit_label(tmp_path) == "unknown"
+
+
+# ---------------------------------------------------------------------------
+# _systemd_exit_reason — real termination cause instead of the generic SIGKILL/
+# OOM/VM-death enumeration (t_13a3e1a6)
+# ---------------------------------------------------------------------------
+
+
+def _write_cgroup(tmp_path: Path, unit: str = "hermes-gateway.service") -> Path:
+    path = tmp_path / "cgroup"
+    path.write_text(f"0::/user.slice/user-1000.slice/{unit}\n", encoding="utf-8")
+    return path
+
+
+def test_systemd_exit_reason_none_when_not_under_systemd(monkeypatch) -> None:
+    """No ``INVOCATION_ID`` (not a systemd unit, or at least not directly) → no claim made."""
+    monkeypatch.delenv("INVOCATION_ID", raising=False)
+    assert lifecycle_ledger._systemd_exit_reason() is None
+
+
+def test_systemd_exit_reason_none_when_unit_undeterminable(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("INVOCATION_ID", "test-invocation")
+    monkeypatch.setattr(lifecycle_ledger, "_PROC_SELF_CGROUP", tmp_path / "missing-cgroup")
+    assert lifecycle_ledger._systemd_exit_reason() is None
+
+
+def test_systemd_exit_reason_classifies_core_dump(monkeypatch, tmp_path: Path) -> None:
+    """A SIGSEGV core-dump (t_11def4b7's real Dec 10 incident) classifies by name, not just a number."""
+    monkeypatch.setenv("INVOCATION_ID", "test-invocation")
+    monkeypatch.setattr(lifecycle_ledger, "_PROC_SELF_CGROUP", _write_cgroup(tmp_path))
+    monkeypatch.setattr(
+        lifecycle_ledger.subprocess, "run",
+        lambda *a, **k: _FakeCompletedProcess(0, "Result=core-dump\nExecMainCode=dumped\nExecMainStatus=11\n"),
+    )
+    reason = lifecycle_ledger._systemd_exit_reason()
+    assert reason is not None
+    assert reason["unit"] == "hermes-gateway.service"
+    assert "SIGSEGV" in reason["classification"]
+    assert "status=11" in reason["classification"]
+
+
+def test_systemd_exit_reason_classifies_oom_kill(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("INVOCATION_ID", "test-invocation")
+    monkeypatch.setattr(lifecycle_ledger, "_PROC_SELF_CGROUP", _write_cgroup(tmp_path))
+    monkeypatch.setattr(
+        lifecycle_ledger.subprocess, "run",
+        lambda *a, **k: _FakeCompletedProcess(0, "Result=oom-kill\nExecMainCode=killed\nExecMainStatus=9\n"),
+    )
+    reason = lifecycle_ledger._systemd_exit_reason()
+    assert reason is not None
+    assert "OOM" in reason["classification"]
+
+
+def test_systemd_exit_reason_none_on_clean_result(monkeypatch, tmp_path: Path) -> None:
+    """A unit that has since cycled cleanly (Result=success) has nothing left to say — the
+    generic enumeration, not a stale/wrong claim, must win."""
+    monkeypatch.setenv("INVOCATION_ID", "test-invocation")
+    monkeypatch.setattr(lifecycle_ledger, "_PROC_SELF_CGROUP", _write_cgroup(tmp_path))
+    monkeypatch.setattr(
+        lifecycle_ledger.subprocess, "run",
+        lambda *a, **k: _FakeCompletedProcess(0, "Result=success\nExecMainCode=exited\nExecMainStatus=0\n"),
+    )
+    assert lifecycle_ledger._systemd_exit_reason() is None
+
+
+def test_systemd_exit_reason_none_when_systemctl_fails(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("INVOCATION_ID", "test-invocation")
+    monkeypatch.setattr(lifecycle_ledger, "_PROC_SELF_CGROUP", _write_cgroup(tmp_path))
+    monkeypatch.setattr(lifecycle_ledger.subprocess, "run", lambda *a, **k: _FakeCompletedProcess(1, ""))
+    assert lifecycle_ledger._systemd_exit_reason() is None
+
+
+def test_report_unclean_exit_prints_systemd_cause_not_generic_enumeration(
+    monkeypatch, tmp_path: Path, caplog
+) -> None:
+    """End-to-end: when systemd has a real cause, the WARNING text carries it instead of the
+    generic SIGKILL/OOM/VM-death enumeration — the actual ask in t_13a3e1a6."""
+    _write_sentinel(tmp_path, {
+        "phase": "running", "pid": _DEAD_PID, "start_time": 1000.0,
+        "started_at": "2026-07-11T04:30:00+00:00",
+    })
+    monkeypatch.setattr(
+        lifecycle_ledger, "_systemd_exit_reason",
+        lambda: {"unit": "hermes-gateway.service", "systemd_result": "core-dump",
+                 "exec_main_code": "dumped", "exec_main_status": 11,
+                 "classification": "core-dump (SIGSEGV, status=11)"},
+    )
+    with caplog.at_level("WARNING", logger="gateway.lifecycle_ledger"):
+        evidence = record_startup(home=tmp_path)
+    assert evidence is not None
+    assert evidence["systemd_exit_reason"]["classification"] == "core-dump (SIGSEGV, status=11)"
+    warning_text = next(r.message for r in caplog.records if "exited UNCLEANLY" in r.message)
+    assert "core-dump (SIGSEGV, status=11)" in warning_text
+    assert "SIGKILL / OOM / VM death" not in warning_text  # real cause replaces the guesswork
+    assert "suspected_oom=False" in warning_text  # point 1: still surfaced alongside
+
+
+def test_report_unclean_exit_falls_back_to_generic_enumeration_without_systemd(
+    monkeypatch, tmp_path: Path, caplog
+) -> None:
+    """No systemd signal available (off-systemd, or overwritten by a later clean cycle) →
+    the historic generic enumeration still fires, unchanged, rather than going silent."""
+    _write_sentinel(tmp_path, {
+        "phase": "running", "pid": _DEAD_PID, "start_time": 1000.0,
+        "started_at": "2026-07-11T04:30:00+00:00",
+    })
+    monkeypatch.setattr(lifecycle_ledger, "_systemd_exit_reason", lambda: None)
+    with caplog.at_level("WARNING", logger="gateway.lifecycle_ledger"):
+        record_startup(home=tmp_path)
+    warning_text = next(r.message for r in caplog.records if "exited UNCLEANLY" in r.message)
+    assert "SIGKILL / OOM / VM death" in warning_text
+    assert "suspected_oom=False" in warning_text
 
 
 def test_sentinel_carries_process_birth_through_exit(tmp_path: Path, monkeypatch) -> None:
