@@ -7,6 +7,11 @@ ASGI layer raises a ``RuntimeError`` because it already tore the connection down
 independently of this send failing, so there is nothing actionable here. They must log at DEBUG,
 not WARNING; anything else sending through the same except block (a genuine transport fault) must
 still log at WARNING so a real problem isn't silenced.
+
+Re-landed for t_326d18e6: this fix shipped once (t_ee5439b9) but the live checkout's HEAD had
+diverged onto an unrelated topic branch that pre-dated it, silently dropping it from the deployed
+code while it kept "existing" in git history on another branch -- the actual root cause of the
+WARNING recurring across profiles after being "fixed" multiple times.
 """
 
 from __future__ import annotations
@@ -51,8 +56,8 @@ def test_classifier_does_not_flag_other_exception_types() -> None:
     assert _is_benign_disconnect_send_error(OSError("broken pipe")) is False
 
 
-def _run_send_and_capture(exc: Exception, caplog) -> None:
-    async def _run() -> None:
+def _run_send_and_capture(exc: Exception, caplog) -> WSTransport:
+    async def _run() -> WSTransport:
         loop = asyncio.get_running_loop()
         ws = _FakeWS(exc)
         transport = WSTransport(ws, loop, peer="10.2.2.240:54892")
@@ -60,15 +65,17 @@ def _run_send_and_capture(exc: Exception, caplog) -> None:
             await transport._safe_send_many(["frame"])
         # Either way the transport must be marked dead -- no retry against a gone socket.
         assert transport.closed is True
+        return transport
 
-    asyncio.run(_run())
+    return asyncio.run(_run())
 
 
 def test_websocket_disconnect_logs_at_debug_not_warning(caplog) -> None:
-    _run_send_and_capture(WebSocketDisconnect(code=1006), caplog)
+    transport = _run_send_and_capture(WebSocketDisconnect(code=1006), caplog)
     levels = [r.levelname for r in caplog.records if r.name == "tui_gateway.ws"]
     assert "WARNING" not in levels
     assert "DEBUG" in levels
+    assert transport.closed_benign is True
 
 
 def test_asgi_send_after_close_runtime_error_logs_at_debug_not_warning(caplog) -> None:
@@ -76,14 +83,24 @@ def test_asgi_send_after_close_runtime_error_logs_at_debug_not_warning(caplog) -
         "Unexpected ASGI message 'websocket.send', after sending 'websocket.close' or response "
         "already completed."
     )
-    _run_send_and_capture(exc, caplog)
+    transport = _run_send_and_capture(exc, caplog)
     levels = [r.levelname for r in caplog.records if r.name == "tui_gateway.ws"]
     assert "WARNING" not in levels
     assert "DEBUG" in levels
+    assert transport.closed_benign is True
 
 
 def test_an_unrelated_send_failure_still_warns(caplog) -> None:
     """Control case: a real transport fault must still surface at WARNING."""
-    _run_send_and_capture(ConnectionResetError("reset"), caplog)
+    transport = _run_send_and_capture(ConnectionResetError("reset"), caplog)
     levels = [r.levelname for r in caplog.records if r.name == "tui_gateway.ws"]
     assert "WARNING" in levels
+    assert transport.closed_benign is False
+
+
+def test_fresh_transport_defaults_to_not_benign() -> None:
+    """Before any send ever happens, closed_benign must default False (not closed yet, and not
+    mistakenly inheriting a stale benign flag from a prior connection/instance)."""
+    transport = WSTransport(_FakeWS(RuntimeError("unused")), asyncio.new_event_loop(), peer="x")
+    assert transport.closed is False
+    assert transport.closed_benign is False

@@ -200,7 +200,9 @@ def _is_benign_disconnect_send_error(exc: Exception) -> bool:
     Both mean exactly the same thing operationally: the peer is gone, there is nothing left to
     deliver to, and the existing ``handle_ws`` disconnect teardown (session detach/reap) already
     runs independently of this send. Routine, not actionable — anything else (a real transport
-    fault, a bug) stays at WARNING. See t_ee5439b9."""
+    fault, a bug) stays at WARNING. See t_ee5439b9 (re-landed t_326d18e6 after a branch-divergence
+    reset dropped it from the deployed checkout) and t_3366ecde/t_fcd8e032 (other callers of this
+    same verdict)."""
     if isinstance(exc, _WebSocketDisconnect):
         return True
     return isinstance(exc, RuntimeError) and "websocket.send" in str(exc) and "close" in str(exc)
@@ -239,8 +241,9 @@ class WSTransport:
         self._closed = False
         #: True once ``_closed`` latched specifically because the peer was already gone (benign
         #: disconnect race — see ``_is_benign_disconnect_send_error``). Callers that need to log a
-        #: failed send (e.g. the ready-frame check in ``handle_ws``) consult this so a routine lost
-        #: race doesn't get escalated past what ``_safe_send_many`` itself already logged for it.
+        #: failed send (e.g. the ready-frame check and ``_WSDispatchLanes.reply`` in ``handle_ws``)
+        #: consult this so a routine lost race doesn't get escalated past what ``_safe_send_many``
+        #: itself already logged for it.
         self._closed_benign = False
         # Token-coalescing buffer. The lock guards the buffer + "armed" flag against worker threads
         # calling write(); the timer handle is only ever touched on the loop thread.
@@ -329,6 +332,12 @@ class WSTransport:
         return self._closed
 
     @property
+    def closed_benign(self) -> bool:
+        """True if the socket latched closed because the peer was already gone (benign disconnect
+        race), as opposed to a real transport fault. Only meaningful once ``closed`` is True."""
+        return self._closed_benign
+
+    @property
     def ws(self) -> Any:
         """The WebSocket this transport writes to (what sign-out tracks a browser tab by)."""
         return self._ws
@@ -405,7 +414,7 @@ class WSTransport:
                         # Routine: the client already left (handle_ws's own receive-side teardown
                         # handles session detach/reap independently of this send failing). Keep the
                         # signal at DEBUG instead of paging WARNING-level monitors for every reload/
-                        # tab-close -- see t_ee5439b9.
+                        # tab-close — see t_ee5439b9.
                         _log.debug("ws send skipped (peer already disconnected) peer=%s error_type=%s",
                                    self._peer, type(exc).__name__)
                     else:
@@ -642,13 +651,25 @@ class _WSDispatchLanes:
             self.send_failed.set_result(None)
 
     async def reply(self, frame: dict, reason: str, msg: str, *args: Any) -> None:
-        """write_async; on failure record *reason* (never over a stall), log *msg* and raise _SendFailed."""
+        """write_async; on failure record *reason* (never over a stall), log *msg* and raise _SendFailed.
+
+        The failure is logged at DEBUG, not WARNING, when the transport's own send already
+        classified it as a benign disconnect race (``WSTransport.closed_benign`` — t_ee5439b9):
+        every dispatched reply (client.hello/client.capabilities on first connect are the most
+        common case, since a reconnect-storm or scale-to-zero cold start can drop the peer mid-
+        handshake) runs through this same path, but unlike ``_safe_send_many``'s own WARNING and
+        the ready-frame check (t_3366ecde), this call site re-escalated every one of them
+        unconditionally until now — the actual gap behind t_326d18e6's recurrence: the benign-
+        disconnect classifier existed and worked, but never reached this caller."""
         assert self.transport is not None
         if not await self.transport.write_async(frame):
             if not self.lane_stalled:
                 self.disconnect_reason = reason
             self.send_failures += 1
-            _log.warning(msg, *args)
+            if self.transport.closed_benign:
+                _log.debug("reply skipped (peer already disconnected): " + msg, *args)
+            else:
+                _log.warning(msg, *args)
             raise _SendFailed
 
     @staticmethod
