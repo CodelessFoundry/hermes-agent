@@ -35,6 +35,10 @@ _READS = frozenset({
     "get_handoff_state", "get_meta", "get_compression_tip", "resolve_session_by_title", "get_messages",
     "session_count", "sanitize_title", "session_yolo_enabled",
     "get_session_model_config_value",
+    # Pure epoch lookup (agent.prompt_refresh.requested_epoch), no write: omitted here raises
+    # GatewayClientError via the catch-all `refused` path below, surfaced as a WARNING
+    # ("Prompt refresh epoch read failed") that degrades to epoch=0 instead of failing hard.
+    "prompt_refresh_epoch",
 })
 # Writes the gateway already performs itself (persistence, accounting, maintenance).
 # The CLI's GatewayAgent has only a compressor view; /compress runs on the gateway.
@@ -575,6 +579,9 @@ class SurfaceLabelReader:
 
     def get_session_model_config_value(self, session_id, key, default=None):
         return self.persistence.sessions.get_model_config_value(session_id, key, default)
+
+    def prompt_refresh_epoch(self, session_id):
+        return self.persistence.sessions.prompt_refresh_epoch(session_id)
 
     def get_meta(self, key):
         return self.persistence.state_meta.get(key)
