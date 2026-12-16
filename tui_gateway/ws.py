@@ -433,12 +433,25 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
     disconnect_reason = "not_connected"
 
     async def _reply(frame: dict, reason: str, msg: str, *args: Any) -> None:
-        """write_async; on failure record *reason*, log *msg* and end the read loop."""
+        """write_async; on failure record *reason*, log *msg* and end the read loop.
+
+        The failure is logged at DEBUG, not WARNING, when the transport's own send already
+        classified it as a benign disconnect race (``WSTransport.closed_benign`` — t_ee5439b9):
+        every dispatched reply (client.hello/client.capabilities on first connect are the most
+        common case, since a reconnect-storm or scale-to-zero cold start can drop the peer mid-
+        handshake) runs through this same path, but unlike ``_safe_send_many``'s own WARNING and
+        the ready-frame check (t_3366ecde), this call site re-escalated every one of them
+        unconditionally until now — the actual gap behind t_326d18e6's recurrence: the benign-
+        disconnect classifier existed and worked, but never reached this caller (t_32da6d36).
+        """
         nonlocal disconnect_reason, send_failures
         if not await transport.write_async(frame):
             disconnect_reason = reason
             send_failures += 1
-            _log.warning(msg, *args)
+            if transport.closed_benign:
+                _log.debug("reply skipped (peer already disconnected): " + msg, *args)
+            else:
+                _log.warning(msg, *args)
             raise _SendFailed
 
     def _error(code: int, message: str, req_id: Any) -> dict:
