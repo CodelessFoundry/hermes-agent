@@ -228,6 +228,9 @@ def non_exclusive_platforms(home: Optional[Path], names: Iterable[str]) -> froze
 _CREDENTIAL_SUFFIXES = (
     "_TOKEN", "_SECRET", "_KEY", "_PASSWORD", "_APP_ID", "_CLIENT_ID", "_BOT_ID", "_ACCOUNT_SID",
     "_SERVICE_ACCOUNT_JSON", "_PROJECT_ID",
+    # SIGNAL_ACCOUNT (the phone number) is Signal's exclusive resource, same role as a bot token —
+    # SIGNAL_HTTP_URL stays excluded (an endpoint, like Mattermost's URL, not a credential).
+    "_ACCOUNT",
 )
 
 

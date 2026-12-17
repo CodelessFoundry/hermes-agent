@@ -1884,6 +1884,8 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
                 "_project_secret",  # Photon/Spectrum: project credentials, not a bot token
                 "_app_id",  # Feishu/Lark app_id — stable, log-safe, already the _app_lock_identity
                 "_client_id", "_bot_id",  # Teams / WeCom app-style id pairs
+                "account",  # Signal: SIGNAL_ACCOUNT (the phone number) is the exclusive resource;
+                            # SIGNAL_HTTP_URL is just an endpoint like Mattermost's URL, excluded on purpose
             )
         ] + [(getattr(adapter, "config", None), attr) for attr in ("token", "bot_token")]
         for obj, attr in candidates:
