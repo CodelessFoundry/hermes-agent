@@ -2,10 +2,11 @@
 
 Ink sends ``slash.exec`` ``voice tts``. The messaging handler sets that chat's
 voice mode to ``all`` and every later reply is synthesized, then handed to
-``LocalSessionAdapter``. It inherits the base ``send_voice``, which only posts
-a media-fallback notice through the adapter's no-op ``send``, so the audio is
-dropped. Nothing plays, the provider is still billed, and Ink's ``/voice off``
-does not clear the owner's mode.
+``LocalSessionAdapter.send_voice``. Since t_610d5c77 that publishes a text
+notice naming the audio file's on-disk path (no silent drop any more), but
+Local still has no way to actually PLAY that audio for a viewer -- so the
+command stays refused: synthesizing audio nothing plays would still bill the
+provider and leave Ink's ``/voice off`` never clearing the owner's mode.
 
 The gateway daemon is real (``python -m gateway.run``). The model and the TTS
 endpoint are one loopback HTTP server that records every request path.
