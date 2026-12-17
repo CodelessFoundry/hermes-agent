@@ -80,6 +80,50 @@ class LocalSessionAdapter(BasePlatformAdapter):
         # TurnRunner already publishes model/tool deltas and settlement exactly once.
         return SendResult(success=True, message_id=uuid.uuid4().hex)
 
+    async def send_document(self, chat_id, file_path, caption=None, file_name=None, reply_to=None,
+                            metadata=None, **kwargs):
+        return await self._publish_local_media_notice(
+            chat_id, kind='file', path=file_path, file_name=file_name, caption=caption)
+
+    async def send_video(self, chat_id, video_path, caption=None, reply_to=None, metadata=None, **kwargs):
+        return await self._publish_local_media_notice(chat_id, kind='video', path=video_path, caption=caption)
+
+    async def send_voice(self, chat_id, audio_path, caption=None, reply_to=None, metadata=None, **kwargs):
+        return await self._publish_local_media_notice(chat_id, kind='audio', path=audio_path, caption=caption)
+
+    async def send_image_file(self, chat_id, image_path, caption=None, reply_to=None, metadata=None, **kwargs):
+        # send_multiple_images routes a local (file://) image here per image, same as the other
+        # media kinds below -- without this override a MEDIA image on Local hit the identical
+        # silent-drop bug.
+        return await self._publish_local_media_notice(chat_id, kind='image', path=image_path, caption=caption)
+
+    async def _publish_local_media_notice(self, chat_id, *, kind, path, file_name=None, caption=None):
+        """A Local-origin MEDIA attachment has nothing to 'transport': the file already lives on
+        this host. Point the viewer straight at its real on-disk path with a sticky
+        ``notification.show`` -- the same off-turn primitive ``_publish_local_notice``
+        (slash_commands_login.py) and ``_publish_local`` (plugin_messages.py) use to reach a
+        Local viewer outside the main turn stream -- instead of falling through to
+        BasePlatformAdapter's cross-platform "could not deliver" notice. That default routes
+        through ``self.send()``, which this adapter deliberately no-ops (TurnRunner already
+        publishes the turn once), so on Local the fallback notice vanished right along with the
+        file: a real attachment, generated fine and left on disk, reported success with nothing
+        ever shown to the user (t_610d5c77).
+        """
+        from pathlib import Path
+        live = self.authority.sessions.get(chat_id)
+        if live is None:
+            logger.warning("[Local] %s notice for %s dropped: no live session for %s", kind, path, chat_id)
+            return SendResult(success=False, error='no live local session to notify')
+        name = file_name or Path(path).name
+        label = {'file': 'Document', 'video': 'Video', 'audio': 'Voice message', 'image': 'Image'}[kind]
+        text = f"\U0001F4CE {label} ready: {name}\n{path}"
+        if caption:
+            text = f"{caption}\n{text}"
+        live.event_stream.publish(chat_id, {
+            "text": text, "level": "info", "kind": "sticky", "key": f"media:{kind}:{uuid.uuid4().hex[:8]}",
+        }, event_type="notification.show")
+        return SendResult(success=True, message_id=uuid.uuid4().hex)
+
     async def edit_message(self, chat_id, message_id, content, *, finalize=False):
         return SendResult(success=True, message_id=message_id)
 
