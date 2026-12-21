@@ -116,20 +116,28 @@ def _dispatch_kind_label(kind) -> Optional[str]:
     return {"catch_up": "catch-up after missed fire", "late": "late"}.get(kind)
 
 
-def _next_run_overdue_seconds(next_run_at: Any) -> Optional[float]:
-    """Seconds the stored ``next_run_at`` is already in the past (negative while still
-    upcoming); None when it is not a parseable ISO timestamp.
+def _seconds_since(timestamp: Any) -> Optional[float]:
+    """Seconds between *now* and a stored ISO timestamp (negative while it's still in the
+    future); None when it is not a parseable ISO timestamp.
 
-    Parses through the scheduler's own ``_parse_aware`` so the CLI and the ticker agree on
-    the instant (mixed UTC offsets, DST folds, legacy naive stamps read as system-local).
+    Parses through the scheduler's own ``_parse_aware`` so every caller agrees with the ticker
+    on the instant (mixed UTC offsets, DST folds, legacy naive stamps read as system-local).
+    Generic on purpose: used for ``next_run_at`` lateness and (t_82463d38) for how long a job
+    has sat ``[paused]``.
     """
     from cron.jobs import _parse_aware
     from hermes_time import now
-    dt = _parse_aware(next_run_at)
+    dt = _parse_aware(timestamp)
     if dt is None:
         return None
     # Same-tzinfo subtraction is wall-clock arithmetic in Python; compare instants.
     return (now().astimezone(UTC) - dt.astimezone(UTC)).total_seconds()
+
+
+def _next_run_overdue_seconds(next_run_at: Any) -> Optional[float]:
+    """Seconds the stored ``next_run_at`` is already in the past (negative while still
+    upcoming); None when it is not a parseable ISO timestamp."""
+    return _seconds_since(next_run_at)
 
 
 def _next_run_row(job: dict[str, Any]) -> tuple[str, str]:
@@ -780,26 +788,89 @@ def _cron_doctor_issues_for_job(job: dict[str, Any]) -> list[str]:
     return issues
 
 
+def _paused_summary_line(job: dict[str, Any]) -> str:
+    """One ``  <id> <name> — paused <age>: <reason>`` line for `cron doctor`'s paused section.
+
+    Age uses ``paused_at``, not any dispatch timestamp — a paused job has none of those, which is
+    exactly why it was invisible to the late-fire check above (t_82463d38).
+    """
+    age_s = _seconds_since(job.get("paused_at"))
+    age = f"{_format_lateness(age_s)} ago" if age_s is not None and age_s >= 0 else "unknown duration"
+    reason = str(job.get("paused_reason") or "").strip() or "no reason recorded"
+    return (f"  {color(job.get('id', '?'), Colors.YELLOW)} {job.get('name', '(unnamed)')} "
+            f"— paused {age}: {reason}")
+
+
+def _open_incident_line(incident: dict[str, Any], job_names: dict[str, str]) -> str:
+    """One ``  <id> [state] <job> — <error>`` line for `cron doctor`'s open-incidents section."""
+    state_display = color(incident.get("state", "?"), _INCIDENT_STATE_COLORS.get(incident.get("state"), Colors.DIM))
+    job_label = job_names.get(incident.get("job_id") or "", incident.get("job_id", "?"))
+    error_text = re.sub(r"\s+", " ", incident.get("error") or "").strip()
+    if len(error_text) > 120:
+        error_text = error_text[:117].rstrip() + "..."
+    return f"  {color(incident.get('id', '?'), Colors.YELLOW)} [{state_display}] {job_label} — {error_text}"
+
+
 def cron_doctor() -> int:
-    """Run read-only cron health checks and return a shell-friendly status."""
-    from cron.jobs import list_jobs
-    jobs = list_jobs(include_disabled=False)
-    findings = [(job, issues) for job in jobs if (issues := _cron_doctor_issues_for_job(job))]
-    if not findings:
+    """Run read-only cron health checks and return a shell-friendly status.
+
+    Three independent, additive checks (t_82463d38 added the last two; the first is unchanged):
+
+    1. Active jobs whose last fire was late/failed/overdue — the original check.
+    2. Jobs currently ``[paused]``. These have ``enabled=False`` (see ``cron.jobs.pause_job``),
+       so the check above — built on ``list_jobs(include_disabled=False)`` — never even looked
+       at them; a profile could have every job paused for weeks and doctor still said "no
+       issues". Surfaced for visibility only; a deliberate pause does not flip the exit code.
+    3. Open (``detected``/``alerted``, i.e. not ``resolved``/``closed``) failure incidents from
+       ``cron.incidents``. The late-fire check only ever looks at the MOST RECENT fire, so a job
+       that failed, has an open un-acked incident, but has since fired on time again read as
+       clean. These DO flip the exit code — an open incident is a real unresolved failure.
+    """
+    from cron.incidents import list_incidents
+    from cron.jobs import _has_pause_marker, list_jobs
+
+    all_jobs = list_jobs(include_disabled=True)
+    active_jobs = [job for job in all_jobs if job.get("enabled", True)]
+    findings = [(job, issues) for job in active_jobs if (issues := _cron_doctor_issues_for_job(job))]
+    paused_jobs = [job for job in all_jobs if _has_pause_marker(job)]
+    open_incidents = [inc for inc in list_incidents() if inc.get("state") in {"detected", "alerted"}]
+
+    if not findings and not paused_jobs and not open_incidents:
         print(color("✓ Cron doctor found no issues", Colors.GREEN))
-        note = f"  Checked {len(jobs)} active job(s)." if jobs else "  No active jobs configured."
+        note = f"  Checked {len(active_jobs)} active job(s)." if active_jobs else "  No active jobs configured."
         print(color(note, Colors.DIM))
         return 0
-    issue_count = sum(len(issues) for _, issues in findings)
-    print(color(f"Cron doctor found {issue_count} issue(s) across {len(findings)} job(s):", Colors.YELLOW))
-    print()
-    for job, issues in findings:
-        print(f"  {color(job.get('id', '?'), Colors.YELLOW)} {job.get('name', '(unnamed)')}")
-        for issue in issues:
-            print(f"    - {issue}")
-    print()
-    print(color("Review the findings above, then run `hermes cron doctor` again.", Colors.DIM))
-    return 1
+
+    if findings:
+        issue_count = sum(len(issues) for _, issues in findings)
+        print(color(f"Cron doctor found {issue_count} issue(s) across {len(findings)} job(s):", Colors.YELLOW))
+        print()
+        for job, issues in findings:
+            print(f"  {color(job.get('id', '?'), Colors.YELLOW)} {job.get('name', '(unnamed)')}")
+            for issue in issues:
+                print(f"    - {issue}")
+        print()
+
+    if paused_jobs:
+        print(color(f"⏸ {len(paused_jobs)} paused job(s) — not checked above; "
+                     "verify they should stay paused:", Colors.YELLOW))
+        for job in paused_jobs:
+            print(_paused_summary_line(job))
+        print()
+
+    if open_incidents:
+        job_names = {job.get("id", ""): (job.get("name") or job.get("id", "?")) for job in all_jobs}
+        print(color(f"⚠ {len(open_incidents)} open cron incident(s) (detected/alerted, not resolved):",
+                     Colors.YELLOW))
+        for inc in open_incidents:
+            print(_open_incident_line(inc, job_names))
+        print(color("  ack a stale one with: hermes cron incidents ack <id>", Colors.DIM))
+        print()
+
+    if findings or open_incidents:
+        print(color("Review the findings above, then run `hermes cron doctor` again.", Colors.DIM))
+        return 1
+    return 0
 
 
 _JOB_ARG_FIELDS = (("name", "name"), ("deliver", "deliver"), ("failure_deliver", "failure_deliver"),
