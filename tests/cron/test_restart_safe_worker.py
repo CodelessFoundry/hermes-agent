@@ -544,6 +544,41 @@ def test_external_worker_crash_recovers_uncertain_attempt(monkeypatch):
     assert get.call_count == 2
 
 
+def test_worker_give_up_reason_survives_the_exit_check_recurrence_166197(monkeypatch):
+    """A worker that hit CronExecutionUnknown (a transient admission RPC failure during a
+    catch-up burst) calls give_up_execution() and durably terminalizes its row to
+    status="unknown" with the REAL cause, then exits 1 by design. FIRER_FINISHED_STATES
+    deliberately excludes "unknown" (reconcile_pending still needs to act on it), so the
+    waiter must not fall through to external_worker_exited_reason()'s generic "without
+    writing a durable terminal state" text -- that claim is false here. The waiter must
+    surface the row's own recorded reason instead (3rd recurrence: t_9809c08a, t_ac459346,
+    t_5cb21e3b)."""
+    from cron import scheduler
+
+    # By the time the waiter's process.wait() unblocks, the worker's own clean
+    # give_up_execution() write has already landed — its row is already "unknown"
+    # with the real cause on the very FIRST ledger read after exit, same as any
+    # other already-terminal row the waiter rechecks for (#166197-recurrence).
+    real_reason = (
+        "Cron execution unverified; reconcile /home/x/cron/admissions/abc.json: "
+        "Gateway connection failed; no local fallback"
+    )
+    get = Mock(return_value={"id": "exec-1", "status": "unknown", "error": real_reason})
+    recover = Mock(side_effect=AssertionError("must not re-sweep an already-terminal row"))
+    monkeypatch.setattr(scheduler, "get_execution", get)
+    monkeypatch.setattr(
+        scheduler, "recover_interrupted_executions", recover, raising=False
+    )
+    process = Mock()
+    process.poll.return_value = 1
+    process.wait.return_value = 1
+
+    with pytest.raises(scheduler._ExternalWorkerPostHandoffError, match="Gateway connection failed"):
+        scheduler._wait_for_external_cron_worker(process, execution_id="exec-1")
+    recover.assert_not_called()
+    assert get.call_count == 1
+
+
 
 
 def test_terminal_early_return_reaps_a_real_worker_process(monkeypatch):
