@@ -3388,18 +3388,6 @@ def _wait_for_external_cron_worker_body(
         from cron.scheduler_diagnostics import external_worker_stderr_tail
 
         stderr_tail = external_worker_stderr_tail(stderr_path) if stderr_path is not None else ""
-        if current and current.get("status") == "unknown" and current.get("error"):
-            # The worker durably terminalized this attempt itself before exiting — most
-            # commonly cron.executions.give_up_execution() after a clean
-            # CronExecutionUnknown admission failure (a transient gateway RPC hiccup
-            # during a catch-up burst, #166197-recurrence). FIRER_FINISHED_STATES
-            # deliberately excludes "unknown" (reconcile_pending() still needs to act on
-            # it), so this waiter must not fall through to the generic
-            # external_worker_exited_reason() text below: that text unconditionally
-            # claims no durable terminal state was written, which is false here — the
-            # row's own ``error`` already names the real, specific cause. Surface that
-            # instead so the job's recorded failure/incident reads true.
-            raise RuntimeError(f"{current['error']}{stderr_tail}")
         raise_if_never_adopted(current, returncode, stderr_tail)
         # The adopted worker died without terminalizing: recover to ``unknown``, not the
         # pre-handoff failure path (which would assert no side effect ran). Record the cause
@@ -3417,11 +3405,6 @@ def _wait_for_external_cron_worker_body(
             current = get_execution(execution_id)
             if current and current.get("status") in FIRER_FINISHED_STATES:
                 return True
-            if current and current.get("status") == "unknown" and current.get("error"):
-                # Same reasoning as the earlier check: a concurrent give_up_execution
-                # (or dead-owner sweep with its own cause) won the race and already
-                # named a real reason — don't clobber it with the generic text.
-                raise RuntimeError(f"{current['error']}{stderr_tail}")
         raise RuntimeError(f"{reason}{stderr_tail}")
 
 
