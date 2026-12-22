@@ -394,3 +394,46 @@ class TestCoerceToolArgsNested:
         args = {"todos": [_json.dumps({"id": "1", "content": "x", "status": "pending"})]}
         result = coerce_tool_args("todo_list", args)
         assert result["todos"][0] == {"id": "1", "content": "x", "status": "pending"}
+
+    def test_skill_manage_operations_malformed_json_left_unparsed(self):
+        """t_ce7f5ba2 / t_815e87c5: skill_manage.operations' real schema wraps its
+        per-action object shapes in anyOf — ``items`` has no top-level "type" key at
+        all. A naive ``items.get("type") == "object"`` check (the first, orphaned fix)
+        misses this shape entirely and still wraps a malformed JSON-array string into
+        a single-element list, which _skill_manage_batch then has to catch deeper than
+        its clean top-level "must be a list" check. Must use _schema_accepts_kind,
+        which walks anyOf/oneOf/allOf, so the raw string is left alone and that
+        top-level check fires loudly instead."""
+        from tools.skill_manager_tool import SKILL_MANAGE_SCHEMA
+        items_schema = SKILL_MANAGE_SCHEMA["parameters"]["properties"]["operations"]["items"]
+        assert items_schema.get("type") is None  # the real shape: anyOf only, no bare "type"
+        malformed = '[{"action": "patch", "name": "foo", "old_string": "bar, "new_string": "baz"}]'
+        with patch("tools.arg_coercion.registry.get_schema", return_value=SKILL_MANAGE_SCHEMA):
+            result = coerce_tool_args("skill_manage", {"operations": malformed})
+            assert result["operations"] == malformed  # unchanged, NOT [malformed]
+
+    def test_skill_manage_malformed_operations_end_to_end_clean_error(self):
+        """Full dispatch path: the coerced (unparsed) string reaches skill_manage()
+        itself and comes back as a clean tool_error, never a silent misbehavior or a
+        crash deeper in the batch handler."""
+        import json as _json
+        from tools.skill_manager_tool import SKILL_MANAGE_SCHEMA, skill_manage
+        malformed = '[{"action": "patch", "name": "foo", "old_string": "bar, "new_string": "baz"}]'
+        with patch("tools.arg_coercion.registry.get_schema", return_value=SKILL_MANAGE_SCHEMA):
+            coerced = coerce_tool_args("skill_manage", {"operations": malformed, "name": None})
+        result = _json.loads(skill_manage(action="", **coerced))
+        assert result["success"] is False
+        assert "must be a non-empty array" in result["error"]
+
+    def test_malformed_json_array_string_still_wrapped_for_scalar_items(self):
+        """Same malformed-JSON situation but items:string — wrapping a bare string in
+        a single-element list IS a plausible repair there, so the original fallback
+        behavior is preserved (only object-shaped items skip the wrap)."""
+        schema = {
+            "name": "test_tool", "description": "test",
+            "parameters": {"type": "object", "properties": {
+                "tags": {"type": "array", "items": {"type": "string"}}}}}
+        malformed = "[not, valid, json"
+        with patch("tools.arg_coercion.registry.get_schema", return_value=schema):
+            result = coerce_tool_args("test_tool", {"tags": malformed})
+            assert result["tags"] == [malformed]

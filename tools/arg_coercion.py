@@ -56,10 +56,26 @@ def coerce_tool_args(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
                     args[key] = coerced
                     continue
                 if value.strip().startswith("["):
+                    items_schema = prop_schema.get("items")
+                    # _schema_accepts_kind (not a bare .get("type")) because real-world schemas
+                    # wrap per-action object shapes in anyOf (skill_manage.operations: a union of
+                    # per-action object branches) — items_schema has no top-level "type" key at all,
+                    # so a flat type-equality check misses this exact shape (confirmed via repro
+                    # against the live SKILL_MANAGE_SCHEMA, t_815e87c5).
+                    items_want_object = _schema_accepts_kind(items_schema, "object")
                     logger.warning("coerce_tool_args: %s.%s looks like a JSON array string "
                                    "but could not be parsed — model may have emitted a "
-                                   "JSON-encoded string instead of a native array. "
-                                   "Falling back to single-element list.", tool_name, key)
+                                   "JSON-encoded string instead of a native array. %s",
+                                   tool_name, key,
+                                   "Leaving unparsed so the tool's own list check rejects it."
+                                   if items_want_object else "Falling back to single-element list.")
+                    if items_want_object:
+                        # items:object (e.g. skill_manage/memory ``operations``): a single string
+                        # element can never satisfy an object-shaped item, so wrapping it just moves
+                        # the failure deeper — into per-item dict access that may not guard its type
+                        # (AttributeError) instead of the tool's own top-level "must be a list"
+                        # check (a clean tool_error). Leave the raw string so that check fires.
+                        continue
                 args[key] = [value]
                 logger.info("coerce_tool_args: wrapped bare string in list for %s.%s", tool_name, key)
                 continue
