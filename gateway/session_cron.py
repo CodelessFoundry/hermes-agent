@@ -159,7 +159,17 @@ CRON_SESSION_READ_ONLY_SURFACE = {'layer': 'gateway', 'code': 'cron_session_read
 # (cron/quota_hold.py parks past a closed usage window; cron/unreachable_retry.py re-runs a
 # never-reached model or a turn the locked store stopped before any tool ran). They cross the
 # authority boundary inside the cron result.
-RUN_JOB_FLAGS = ('_model_unreachable', '_session_storage_busy', '_quota_hold_seconds')
+#
+# ``_quota_hold_provider`` must ride alongside ``_quota_hold_seconds``: cron/scheduler.py stamps
+# both from the same AuthError (cron/quota_hold.py's hold_seconds_from_failure /
+# hold_provider_from_failure), and scheduler_bookkeeping.finish_completed_run reads the provider
+# to render an Anthropic usage-limit hold as last_status='paused_usage_limit' instead of the
+# generic 'error' Codex's own quota wall still uses. Dropping it here left the hold mechanics
+# intact (next_run_at still parked — it only needs _quota_hold_seconds) but silently discarded
+# the provider label every time run_job executed through the owner/authority RPC boundary
+# (job_executes_in_gateway == True, the production path), so the job rendered as a red
+# triage-me 'error' even though the park worked correctly (t_317282ed BUILD #2).
+RUN_JOB_FLAGS = ('_model_unreachable', '_session_storage_busy', '_quota_hold_seconds', '_quota_hold_provider')
 
 
 async def operation(authority, name, params, actor=None):
