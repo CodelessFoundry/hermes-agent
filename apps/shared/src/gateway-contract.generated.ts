@@ -1694,12 +1694,12 @@ export interface RoomEvent {
   created_at: number
   idempotent?: boolean
 }
-/** ``hosted_rooms._ACTOR_FIELDS``; member replies carry ``profile`` plus, when known, ``display_name`` and the peer ``connection_id`` (``hosted_room_discussion._member_actor``). */
+/** ``gateway/hosted_rooms.py::_validate_actor`` / ``_OPTIONAL_ACTOR_FIELDS``: every actor has ``kind``/``id``; a member actor also carries ``profile`` (always) and, when present, ``display_name`` and ``connection_id`` (``hosted_room_discussion.py::_member_actor``). */
 export interface RoomActor {
   kind: string
   id: string
-  profile?: string | null
   display_name?: string | null
+  profile?: string | null
   connection_id?: string | null
 }
 export interface GroupsCreateParams {
@@ -1726,48 +1726,23 @@ export interface GroupsStateParams {
   room_id: string
   include_disbanded?: boolean | null
 }
-/** ``change_events``: this backend broadcasts ``groups.changed`` when the room moves, so a client's poll is only a backstop (absent on older backends: keep polling at the old rate). */
 export interface GroupsStateResult {
   room: Room
   driver_status?: RoomDriverStatus | null
-  context?: RoomContext | null
-  change_events?: boolean | null
 }
-/** ``HostedRoomService.status(room_id)``; ``pending_actions`` rows are the exact attempt (``hosted_room_service.attempt_action``: ``kind`` + ``member_id``/``task_id``/``execution_generation``) or the driver's approval action (``kind: approval`` + run/session/approval context), or a stalled room preparation's Retry (``task_id`` ``prepare:<room_id>``, ``member_id`` the members not woken). ``member_activity`` lists live tasks in admission order (absent from older gateways). ``last_error`` is this room's last preparation failure, null once one succeeds. */
+/** ``HostedRoomService.status(room_id)``; ``pending_actions`` rows are ``{kind: retry, task_id}`` or the driver's approval action (``kind: approval`` + run/session/approval context). */
 export interface RoomDriverStatus {
   running: boolean
   working: boolean
   blocked: boolean
   counts: Record<string, number>
   pending_actions: Record<string, unknown>[]
-  member_activity?: RoomMemberActivity[]
-  last_error?: string | null
-  max_rounds?: number | null
-  max_continues?: number | null
-  routing_modes?: string[] | null
   peer_routes: PeerRouteStatus[]
-}
-/** One live room task: ``status`` is ``queued``, ``running`` or ``stopping``. ``thread_id`` and ``round_index`` name the thread and 0-based round it works in; ``started_at`` is when it began running; ``tool`` (the tool it is in now) and ``progress_at`` (its last frame) come only from the process running the turn. */
-export interface RoomMemberActivity {
-  member_id: string
-  status: string
-  thread_id?: string | null
-  round_index?: number | null
-  started_at?: number | null
-  tool?: string | null
-  progress_at?: number | null
 }
 export interface PeerRouteStatus {
   room_id: string
   member_id: string
   status: string
-}
-/** ``gateway/hosted_room_context.py::room_context``: the purpose and shared notes every member's turn prompt carries (inside the user-role message). */
-export interface RoomContext {
-  purpose: string
-  notes: string
-  routing?: 'everyone' | 'lead' | 'auto'
-  lead_member_id?: string
 }
 export interface GroupsSendParams {
   profile?: string | null
@@ -1789,26 +1764,6 @@ export interface GroupsRenameParams {
 }
 export interface GroupsRenameResult {
   room: Room
-}
-export interface GroupsMembersUpdateParams {
-  profile?: string | null
-  room_id: string
-  event_id: string
-  expected_revision: number
-  members: RoomMemberInput[]
-}
-export interface GroupsContextParams {
-  profile?: string | null
-  room_id: string
-  event_id: string
-  purpose: string
-  notes: string
-  routing?: 'everyone' | 'lead' | 'auto' | null
-  lead_member_id?: string | null
-}
-export interface GroupsContextResult {
-  context: RoomContext
-  event: RoomEvent
 }
 export interface GroupsLogParams {
   profile?: string | null
@@ -1852,15 +1807,6 @@ export interface GroupsStopParams {
 export interface GroupsStopResult {
   cancelled: number
 }
-export interface GroupsContinueParams {
-  profile?: string | null
-  room_id: string
-  discussion_event_id: string
-}
-export interface GroupsContinueResult {
-  continued?: boolean
-  event: RoomEvent
-}
 export interface GroupsApproveParams {
   profile?: string | null
   room_id: string
@@ -1880,8 +1826,6 @@ export interface GroupsRetryParams {
   profile?: string | null
   room_id: string
   task_id: string
-  member_id?: string | null
-  execution_generation?: number | null
 }
 export interface GroupsRetryResult {
   retried?: boolean
@@ -1961,7 +1905,6 @@ export interface GroupsPeerInviteParams {
   member_id?: string | null
   grant_id?: string | null
   ttl_seconds?: number | null
-  status_ttl_seconds?: number | null
 }
 export interface GroupsPeerInviteResult {
   grant: string
@@ -1998,7 +1941,7 @@ export interface BotRelayRosterSyncParams {
   profile?: string | null
   agents?: RelayAgentRow[] | null
 }
-/** A roster row the Desktop pushes (``bots/relay.py::_normalize_roster_row``); invalid rows are dropped server-side, so the shape stays open. */
+/** A roster row the Desktop pushes (``tools/bot_relay.py::_normalize_roster_row``); invalid rows are dropped server-side, so the shape stays open. */
 export interface RelayAgentRow {
   profile?: string | null
   handle?: string | null
@@ -2018,7 +1961,7 @@ export interface BotRelayOutboxDrainParams {
 export interface BotRelayOutboxDrainResult {
   envelopes: RelayEnvelope[]
 }
-/** ``bots/relay.py::enqueue_envelope``. */
+/** ``tools/bot_relay.py::enqueue_envelope``. */
 export interface RelayEnvelope {
   id: string
   created_at: number
@@ -2032,27 +1975,14 @@ export interface RelayEnvelope {
 }
 /** ``profile`` here is the TARGET profile on this gateway (also what the desktop route wrapper adds). */
 export interface BotRelayDeliverParams {
-  id: string
   profile: string
   message: string
   from_profile?: string | null
   from_handle?: string | null
   from_connection?: string | null
 }
-/** A delivery's receipt from the target profile's authority (``gateway/session_bot.py``), the same on the canonical door and across this relay bridge. It names its admission, unless ``refused``: a terminal ``failed`` receipt for a delivery that was never admitted (refused by the FIFO, or settled as not sent), which the relay settles as the sender's answer. */
 export interface BotRelayDeliverResult {
-  status: string
-  delivery_id: string
-  profile_home: string
-  session_id: string
-  admission_id?: string | null
-  refused?: true | null
-  message: string
-  reply?: string | null
-  retry_admission_id?: string | null
-  error?: string | null
-  reason?: string | null
-  target_state?: 'idle' | 'working' | 'waiting_approval' | 'waiting_clarify' | 'paused' | null
+  reply: string
 }
 export interface BotRelayReplyParams {
   profile?: string | null
@@ -2061,27 +1991,43 @@ export interface BotRelayReplyParams {
   error?: string | null
   reason?: string | null
 }
-/** ``profile`` is the SENDER bot; it routes the call to that profile's connection. */
-export interface BotDeliveryListParams {
-  profile?: string | null
+export interface BrowserControllerRegisterParams {
+  session_id: string
+  controller_id: string
+  browser_profile_id: string
+  capabilities?: string[] | null
+  protocol_version?: unknown | null
+  principal_id?: string | null
 }
-export interface BotDeliveryListResult {
-  sender: string
-  deliveries: BotDeliveryRow[]
+export interface BrowserControllerRegisterResult {
+  scope: ControllerScope
 }
-/** ``bots/delivery_status.py::list_sender_deliveries``. ``since`` is the receipt's last write (epoch seconds); ``waiting_on`` is set for ``waiting_on_you``, ``reason`` (+ ``error``) for ``failed`` — ``unknown_outcome`` means the target may have acted: never resend it. */
-export interface BotDeliveryRow {
-  delivery_id: string
-  target: string
-  target_handle: string
-  state: BotDeliveryState
-  since: number
-  preview: string
-  waiting_on?: string | null
-  reason?: string | null
-  error?: string | null
+export interface ControllerScope {
+  principal_id: string
+  profile_id: string
+  session_id: string
+  controller_id: string
+  browser_profile_id: string
+  transport_family: string
+  capabilities: string[]
 }
-export type BotDeliveryState = 'queued' | 'claimed' | 'working' | 'waiting_on_you' | 'failed'
+export interface BrowserControllerResultParams {
+  session_id: string
+  command_id: string
+  ok?: unknown | null
+  result?: unknown | null
+  error?: unknown | null
+}
+export interface BrowserControllerResultResult {
+  accepted: boolean
+}
+/** Every controller call names the session the controller is attached to. */
+export interface BrowserControllerParams {
+  session_id: string
+}
+export interface BrowserControllerDetachResult {
+  detached?: boolean
+}
 export interface I18nLanguagesResult {
   languages: LanguageOption[]
 }
@@ -6896,9 +6842,7 @@ export interface RpcMethods {
   'billing.state': { params: ProfileParams; result: BillingStateResult }
   /** Run the billing:manage device flow; the URL/code arrive via billing.step_up.verification. */
   'billing.step_up': { params: BillingStepUpParams; result: BillingStepUpResult }
-  /** Read-only: this bot's unsettled message_agent deliveries to local teammates, newest first. */
-  'bot_delivery.list': { params: BotDeliveryListParams; result: BotDeliveryListResult }
-  /** Forward an identified DM to the target profile's authority and return its delivery receipt. */
+  /** Deliver a relayed DM into a Bot Chat on this gateway and return the one-turn reply (blocking). */
   'bot_relay.deliver': { params: BotRelayDeliverParams; result: BotRelayDeliverResult }
   /** Atomically claim every pending cross-connection envelope queued on this gateway. */
   'bot_relay.outbox.drain': { params: BotRelayOutboxDrainParams; result: BotRelayOutboxDrainResult }
@@ -6906,6 +6850,14 @@ export interface RpcMethods {
   'bot_relay.reply': { params: BotRelayReplyParams; result: OkResult }
   /** Replace this gateway's view of agents on other connections; answers the accepted row count. */
   'bot_relay.roster.sync': { params: BotRelayRosterSyncParams; result: BotRelayRosterSyncResult }
+  /** Hard-detach only the controller owned by this authenticated transport. */
+  'browser.controller.detach': { params: BrowserControllerParams; result: BrowserControllerDetachResult }
+  /** Acknowledge a heartbeat only for this transport's own attached controller. */
+  'browser.controller.heartbeat': { params: BrowserControllerParams; result: OkResult }
+  /** Attach this connection as the browser controller for one session; fails closed (4403). */
+  'browser.controller.register': { params: BrowserControllerRegisterParams; result: BrowserControllerRegisterResult }
+  /** Deliver one command result to the broker; accepted is false for unknown or settled command ids. */
+  'browser.controller.result': { params: BrowserControllerResultParams; result: BrowserControllerResultResult }
   /** Inspect, attach to, or drop the CDP browser the tools use; ``messages`` narrate a connect. */
   'browser.manage': { params: BrowserManageParams; result: BrowserManageResult }
   /** Lock one answer of a batch clarify request (editable until every question is locked). */
@@ -7006,10 +6958,6 @@ export interface RpcMethods {
   'groups.attachment.upload': { params: GroupsAttachmentUploadParams; result: RoomAttachment }
   /** Describe the hosted-room protocol implemented by this gateway. */
   'groups.capabilities': { params: GroupsCapabilitiesParams; result: GroupsCapabilitiesResult }
-  /** Set one hosted room's purpose and shared notes; members see them from the next message. */
-  'groups.context': { params: GroupsContextParams; result: GroupsContextResult }
-  /** Grant a discussion paused at its cap (room.activity bounded) one more budget; writes room.continued. */
-  'groups.continue': { params: GroupsContinueParams; result: GroupsContinueResult }
   /** Create a hosted room idempotently; authority is this gateway's stable install identity. */
   'groups.create': { params: GroupsCreateParams; result: GroupsCreateResult }
   /** Fence this gateway's stale room authority against a proven newer epoch. */
@@ -7024,8 +6972,6 @@ export interface RpcMethods {
   'groups.list_all': { params: GroupsListParams; result: GroupsListAllResult }
   /** A monotonic room-log delta after since_seq, bounded by count and page bytes. */
   'groups.log': { params: GroupsLogParams; result: GroupsLogResult }
-  /** Replace the local roster of an idle hosted room while preserving the room and its history. */
-  'groups.members.update': { params: GroupsMembersUpdateParams; result: GroupsRenameResult }
   /** Mint one target-issued room/profile grant for a prospective room home. */
   'groups.peer.invite': { params: GroupsPeerInviteParams; result: GroupsPeerInviteResult }
   /** Register and probe one scoped peer route on the room home. */
@@ -7431,11 +7377,14 @@ export const RPC_METHODS = [
   'billing.keep_going_on_credits',
   'billing.state',
   'billing.step_up',
-  'bot_delivery.list',
   'bot_relay.deliver',
   'bot_relay.outbox.drain',
   'bot_relay.reply',
   'bot_relay.roster.sync',
+  'browser.controller.detach',
+  'browser.controller.heartbeat',
+  'browser.controller.register',
+  'browser.controller.result',
   'browser.manage',
   'clarify.lock',
   'cli.exec',
@@ -7486,8 +7435,6 @@ export const RPC_METHODS = [
   'groups.attachment.download',
   'groups.attachment.upload',
   'groups.capabilities',
-  'groups.context',
-  'groups.continue',
   'groups.create',
   'groups.demote',
   'groups.disband',
@@ -7495,7 +7442,6 @@ export const RPC_METHODS = [
   'groups.list',
   'groups.list_all',
   'groups.log',
-  'groups.members.update',
   'groups.peer.invite',
   'groups.peer.register',
   'groups.peer.revoke',

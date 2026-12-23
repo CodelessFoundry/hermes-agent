@@ -258,7 +258,22 @@ def _reject_inherited_task_mutation(tid: str, env_tid: Optional[str] = None) -> 
             "card with kanban_create; only the card's own worker may change it.")
 
 
-def _enforce_worker_task_ownership(tid: str) -> None:
+_TOOL_TO_CLI_VERB = {
+    "kanban_complete": "complete",
+    "kanban_block": "block",
+    "kanban_schedule": "schedule",
+    "kanban_request_review": "request-review",
+    "kanban_request_changes": "request-changes",
+    "kanban_heartbeat": "heartbeat",
+    "kanban_attach": "attach",
+    # kanban_attach_url has no CLI verb of its own; "attach" is the closest
+    # non-worker route (download the URL locally first, then attach the file).
+    "kanban_attach_url": "attach",
+    "kanban_unblock": "unblock",
+}
+
+
+def _enforce_worker_task_ownership(tid: str, tool_name: str = "complete") -> None:
     """A dispatcher-spawned worker may only mutate its own HERMES_KANBAN_TASK; a
     prompt-injected ``task_id`` must not corrupt sibling/cross-tenant runs.
     Orchestrators (toolset enabled, no env task) legitimately route child tasks.
@@ -266,6 +281,13 @@ def _enforce_worker_task_ownership(tid: str) -> None:
     Tools like ``kanban_complete`` / ``kanban_block`` / ``kanban_heartbeat`` mutate run-lifecycle state, so
     a buggy or prompt-injected worker that passed an explicit ``task_id`` for some other task could corrupt
     sibling or cross-tenant runs (see #19534).
+
+    A worker that genuinely NEEDS to close/mutate a sibling card (a verified duplicate,
+    finished work filed under another id, an auto-escalated status-mismatch card it owns)
+    still cannot do it from here — the scoping gate stays absolute, no cross-task authority
+    is granted. What it was missing was a concrete non-worker route instead of only the
+    refusal, which otherwise leaves the ask parked on the digest forever (t_b9361ca4): the
+    error now names the CLI command a human runs from an unscoped shell.
     """
     env_tid = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
     if env_tid and not owned_kanban_task():
@@ -274,9 +296,15 @@ def _enforce_worker_task_ownership(tid: str) -> None:
         _reject_inherited_task_mutation(tid, env_tid)
         return
     if env_tid and tid != env_tid:
+        board = os.environ.get("HERMES_KANBAN_BOARD")
+        board_flag = f"--board {board} " if board else ""
+        verb = _TOOL_TO_CLI_VERB.get(tool_name, "complete")
         raise _Reject(
             f"worker is scoped to task {env_tid}; refusing to mutate {tid}. Use kanban_comment "
-            f"to hand off information to other tasks, or kanban_create to spawn follow-up work.")
+            f"to hand off information to other tasks, or kanban_create to spawn follow-up work. "
+            f"If this genuinely needs to be done now (verified duplicate, finished work filed "
+            f"under another id), the route is: from a shell with no HERMES_KANBAN_TASK set (not "
+            f"a dispatcher worker), run `hermes kanban {board_flag}{verb} {tid}`.")
 
 
 def _worker_guard(tool_name: str, args: dict) -> str:
@@ -297,7 +325,7 @@ def _worker_guard(tool_name: str, args: dict) -> str:
     """
     _reject_delegated_child_mutation(tool_name)
     tid = _require_task_id(args)
-    _enforce_worker_task_ownership(tid)
+    _enforce_worker_task_ownership(tid, tool_name)
     if (
         tool_name in _RUN_LIFECYCLE_TOOLS
         and owned_kanban_task()
@@ -324,13 +352,61 @@ def _require_orchestrator_tool(tool_name: str) -> None:
             "kanban_heartbeat, or kanban_comment for their assigned task.")
 
 
+def _reject_cross_board_arg_when_pinned(board: Optional[str], kb) -> None:
+    """``board=`` cannot re-bind a session whose ``HERMES_KANBAN_DB`` env var
+    already pins a specific file — the dispatcher sets this on every
+    kanban-dispatched worker (``kanban_db_dispatch.py``), and
+    ``kanban_db._board_path`` honours that env override unconditionally,
+    before it ever looks at a ``board=`` argument. A top-level session (cron,
+    interactive) never has ``HERMES_KANBAN_DB`` set, so ``board=`` genuinely
+    re-binds there and this check is a no-op.
+
+    Without this guard a mismatched ``board=`` on a pinned session is not
+    rejected: it silently lands on the pinned board (``kanban_create``) or
+    fails with a generic "unknown task"/"task not found" (``kanban_show``,
+    ``kanban_comment``) that reads as "wrong id", not "wrong board" — see
+    kanban:t_d43a06c6. Three workers independently burned ~72h re-confirming
+    ids by sqlite before concluding (wrongly) that cross-board access itself
+    was impossible.
+    """
+    requested = kb._normalize_board_slug(board)
+    if requested is None:
+        return  # no explicit board= — nothing to re-bind, nothing to reject
+    if not os.environ.get("HERMES_KANBAN_DB", "").strip():
+        return  # top-level session: board= legitimately re-binds, unchanged
+    # Prefer the raw HERMES_KANBAN_BOARD env var over get_current_board(): the
+    # dispatcher sets it to the exact slug it pinned (kanban_db_dispatch.py),
+    # and get_current_board() would otherwise fall back to 'default' if that
+    # board's directory were ever removed out from under a live worker —
+    # reporting a wrong/stale "bound to" board in the error is worse than a
+    # slightly defensive read of the env var the dispatcher itself wrote.
+    bound = kb._normalize_board_slug(os.environ.get("HERMES_KANBAN_BOARD")) or kb.get_current_board()
+    if requested != bound:
+        raise _Reject(
+            f"kanban: board={requested!r} is not available in this context. "
+            f"This session is pinned to board {bound!r} via HERMES_KANBAN_DB "
+            "(every kanban-dispatched worker is pinned to its own board at "
+            "spawn, and delegate_task children inherit the parent's pin) — "
+            "the board= argument cannot re-bind it. Cross-board access "
+            "requires a top-level session with no HERMES_KANBAN_DB override "
+            "(a cron pass, or an interactive/CLI session), not a board= "
+            "override from a worker. See daily-domain-audit skill, "
+            "references/cross-board-kanban-writes.md."
+        )
+
+
 @contextmanager
 def _board(board: Optional[str], *, quiet_close: bool = False):
     """``with _board(slug) as (kb, conn)``; lazy import so the module loads in non-kanban
     contexts. ``board=None`` keeps the env/symlink resolution chain; an explicit slug
-    overrides it per call. ``quiet_close`` swallows close() errors (best-effort bridges)."""
+    overrides it per call, UNLESS this session is already pinned to a board via
+    ``HERMES_KANBAN_DB`` (see ``_reject_cross_board_arg_when_pinned``), in which case a
+    mismatched slug is rejected with a message naming the real restriction rather than
+    silently landing on the pinned board or surfacing as a misleading "unknown task".
+    ``quiet_close`` swallows close() errors (best-effort bridges)."""
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
+    _reject_cross_board_arg_when_pinned(board, kb)
     conn = kbc.connect(board=board)
     try:
         yield kb, conn
@@ -843,6 +919,11 @@ def _handle_block(args: dict, **kw) -> str:
     reason = _redact(
         _require_text(args, "reason", "reason is required — explain what input you need"))
     kind = args.get("kind")
+    metadata = args.get("metadata")
+    _require_dict_metadata(metadata)
+    if isinstance(metadata, dict):
+        metadata = _redact_metadata(metadata) or metadata
+    metadata = _stamp_worker_session_metadata(tid, metadata)
     with _board(args.get("board")) as (kb, conn):
         _check(kind is None or kind in kb.VALID_BLOCK_KINDS,
                f"kind must be one of {sorted(kb.VALID_BLOCK_KINDS)} (or omit it)")
@@ -862,7 +943,8 @@ def _handle_block(args: dict, **kw) -> str:
                f"{sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} (got {kind!r}). If the task is actually "
                f"finished or cannot proceed for another reason, call kanban_complete instead — "
                f"the completion judge will evaluate it.")
-        ok = kb.block_task(conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id(tid))
+        ok = kb.block_task(conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id(tid),
+                           metadata=metadata)
         _check(ok, f"could not block {tid} (unknown id or not in running/ready)")
         landed_kind = kb.get_task(conn, tid).block_kind
         extra: dict = {"block_kind": landed_kind}
@@ -1303,7 +1385,7 @@ def _handle_unblock(args: dict, **kw) -> str:
     tid = args.get("task_id")
     _check(tid, "task_id is required")
     tid = str(tid)
-    _enforce_worker_task_ownership(tid)
+    _enforce_worker_task_ownership(tid, "kanban_unblock")
     with _board(args.get("board")) as (kb, conn):
         _check(kb.unblock_task(conn, tid), f"could not unblock {tid} (not blocked or unknown)")
         return _ok(task_id=tid, **_fields(kb.get_task(conn, tid), ("status",)))

@@ -489,6 +489,40 @@ def _anthropic_cfg_base_url(model_cfg: dict[str, Any]) -> str:
     return cfg_base_url if _anthropic_base_url_override_ok(cfg_base_url) else ""
 
 
+# t_0d53d772: when the pool can't compute a precise reset time, fall back to this cheap-poll
+# interval rather than None — matches t_317282ed BUILD #1's original spec ("record reset time
+# from the response headers when present, else poll cheaply every 30 min").
+_ANTHROPIC_COOLDOWN_UNKNOWN_FALLBACK_SECONDS = 1800.0
+
+
+def _anthropic_model_cooldown_retry_after(model: str) -> float:
+    """Seconds until *model*'s pool cooldown lifts. Always positive.
+
+    Feeds :class:`AuthError`'s ``retry_after`` so a cron job hitting this wall carries the
+    same "retry after <N>s" shape Codex's quota AuthError already does — without it,
+    ``cron/quota_hold.py``'s ``hold_seconds_from_failure`` (which only reads
+    ``AuthError.retry_after`` or a "retry after Ns" string) never engages, and the job keeps
+    re-firing into a window it cannot pass (t_317282ed BUILD #2).
+
+    This is called only after ``_anthropic_token_or_raise`` has already confirmed *model* is
+    blocked (the unscoped resolve succeeded but the model-scoped one returned None), so a pool
+    read that can't produce a precise number — ``next_available_at`` returning ``None``, or a
+    read exception — is not "no wait needed"; it means the pool just can't say exactly how long,
+    and must still return a positive fallback. Returning ``None``/``0`` here was the actual
+    regression (t_0d53d772): the AuthError's ``retry_after`` went missing, so
+    ``hold_seconds_from_failure`` could never engage and the run fell through to a bare
+    ``RuntimeError``/"error" status instead of the pause-and-resume ``paused_usage_limit`` one.
+    """
+    import time
+    try:
+        until = load_pool("anthropic").next_available_at(model=model)
+    except Exception:
+        return _ANTHROPIC_COOLDOWN_UNKNOWN_FALLBACK_SECONDS
+    if until is None:
+        return _ANTHROPIC_COOLDOWN_UNKNOWN_FALLBACK_SECONDS
+    return max(until - time.time(), 0.0) or _ANTHROPIC_COOLDOWN_UNKNOWN_FALLBACK_SECONDS
+
+
 def _anthropic_token_or_raise(*, model: str | None = None) -> str:
     from agent.anthropic_credentials import resolve_anthropic_token
     token = resolve_anthropic_token(model=model)
@@ -497,17 +531,26 @@ def _anthropic_token_or_raise(*, model: str | None = None) -> str:
         # would send them chasing a cooldown that lifts on its own.
         from agent.auxiliary_unavailable import pool_cooldown_message
         if cooldown := pool_cooldown_message("anthropic", rate_limited_only=True):
-            raise AuthError(cooldown, provider="anthropic", code=MODEL_RATE_LIMITED_CODE)
+            raise AuthError(cooldown, provider="anthropic", code=MODEL_RATE_LIMITED_CODE,
+                            relogin_required=False, retryable=True)
         if model and (unscoped := resolve_anthropic_token()):
+            # This is a quota wall, so it MUST carry the transient rate-limit code AND a
+            # positive retry_after. Without it `is_rate_limited_auth_error()` returns False and
+            # a Kanban worker that hit a 429 exits 1 instead of KANBAN_RATE_LIMIT_EXIT_CODE — the
+            # dispatcher then books a provider outage as the task's own failure and burns its
+            # retry budget (#124xxx, t_0d53d772).
             raise AuthError(_anthropic_model_refusal(unscoped, model), provider="anthropic",
-                            code=MODEL_RATE_LIMITED_CODE)
+                            code=MODEL_RATE_LIMITED_CODE, relogin_required=False, retryable=True,
+                            retry_after=_anthropic_model_cooldown_retry_after(model))
         # Every stored login cooling for this model: the model-less lookup above is refused by the same
         # windows, so it cannot tell a cooldown from an empty store (#128510).
         if model and (reset := _anthropic_model_reset(model)):
             from agent.auxiliary_unavailable import format_local_reset
             raise AuthError(f"Every Anthropic credential is rate-limited for {model} until {format_local_reset(reset)}; "
                             "other Claude models remain available (see `hermes auth list`).",
-                            provider="anthropic", code=MODEL_RATE_LIMITED_CODE)
+                            provider="anthropic", code=MODEL_RATE_LIMITED_CODE,
+                            relogin_required=False, retryable=True,
+                            retry_after=_anthropic_model_cooldown_retry_after(model))
         raise AuthError(_NO_ANTHROPIC_CREDENTIALS_MSG, provider="anthropic")
     return token
 
