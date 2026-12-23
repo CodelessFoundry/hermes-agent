@@ -1353,6 +1353,40 @@ def _configure_hypothesis(config) -> None:
 @pytest.hookimpl(trylast=True)  # after _pytest.tmpdir has built config._tmp_path_factory
 def pytest_configure(config):
     """Register markers used by hermetic conftest."""
+    # LOCAL STOPGAP (harness, t_87e2ad27, 2026-11-11): environment-independent retention
+    # floor, carried ahead of upstream hermes-agent#145972 (open since 2026-10-28, same
+    # values, same mechanism — this mirrors that PR's conftest.py hunk exactly to minimize
+    # the merge conflict when it lands). This assigns directly onto the TempPathFactory
+    # instance pytest already built (nothing reads config.option.tmp_path_retention_* here;
+    # pytest only consumes these as ini/cli values at factory-construction time, which has
+    # already happened by this trylast hook — see _pytest.tmpdir.TempPathFactory.getbasetemp
+    # and pytest_sessionfinish, which read factory._retention_count / ._retention_policy).
+    # Being plain Python inside a hook pytest always calls, this has NO dependency on
+    # PYTEST_ADDOPTS, TMPDIR, or shell shape (login/non-login/interactive) — unlike the
+    # ~/.bashrc / ~/.profile / systemd --user-environment exports, which measurably do not
+    # reach `bash -c` / `sh -c` (what cron and plain `ssh host cmd` use). Expect this hunk to
+    # merge-conflict with #145972 and to be overwritten by a future `hermes update` pull;
+    # that is accepted — the upstream PR is the real fix, this is a floor until it lands.
+    # KNOWN RESIDUAL DEFECT, 2026-11-14 (t_7fe319fa, 3rd recurrence): this
+    # retention knob only ever bounds COUNT, never SIZE. A real-install e2e
+    # probe that provisions its own fresh venv under tmp_path can be
+    # multiple GB in ONE session; 2-3 such "failed" (retained) sessions
+    # refill a 58G root disk on their own regardless of this count. The
+    # actual size driver (each isolated-HERMES_HOME probe rebuilding its own
+    # uv package cache instead of reusing the host's shared one) is a
+    # test-code fix, tracked upstream, not something this hook can reach.
+    # The durable backstop for the SIZE problem is now an OS-level hourly
+    # crontab entry (outside this checkout entirely, so no `hermes update`
+    # can drop it): ~/.hermes/profiles/harness/scripts/pytest_basetemp_ceiling.py,
+    # which enforces an actual byte ceiling across /tmp/pytest-of-* and prunes
+    # oldest-first when pytest's own policy below leaves too much behind.
+    try:
+        factory = config._tmp_path_factory
+    except AttributeError:  # older pytest: keep the default rather than fail the run
+        pass
+    else:
+        factory._retention_count = 2
+        factory._retention_policy = "failed"
     _relocate_basetemp_outside_operator_home(config)
     _stop_in_process_servers_fast()
     _leaked_pythonpath = _drop_hermes_exported_pythonpath()

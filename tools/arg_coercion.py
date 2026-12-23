@@ -8,7 +8,6 @@ conservative: originals are kept whenever a repair is not unambiguous.
 
 import json
 import logging
-from decimal import Decimal, InvalidOperation
 from typing import Any, Dict
 
 from tools.registry import registry
@@ -43,7 +42,7 @@ def coerce_tool_args(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
         if not prop_schema:
             continue
         prop_schema = resolve_local_schema_ref(prop_schema, parameters)
-        expected = prop_schema.get("type") or _union_branch_types(prop_schema, parameters)
+        expected = prop_schema.get("type")
         is_container = isinstance(value, (list, tuple))
 
         # Bare non-list value for an array schema. Strings go through
@@ -57,10 +56,26 @@ def coerce_tool_args(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
                     args[key] = coerced
                     continue
                 if value.strip().startswith("["):
+                    items_schema = prop_schema.get("items")
+                    # _schema_accepts_kind (not a bare .get("type")) because real-world schemas
+                    # wrap per-action object shapes in anyOf (skill_manage.operations: a union of
+                    # per-action object branches) — items_schema has no top-level "type" key at all,
+                    # so a flat type-equality check misses this exact shape (confirmed via repro
+                    # against the live SKILL_MANAGE_SCHEMA, t_815e87c5).
+                    items_want_object = _schema_accepts_kind(items_schema, "object")
                     logger.warning("coerce_tool_args: %s.%s looks like a JSON array string "
                                    "but could not be parsed — model may have emitted a "
-                                   "JSON-encoded string instead of a native array. "
-                                   "Falling back to single-element list.", tool_name, key)
+                                   "JSON-encoded string instead of a native array. %s",
+                                   tool_name, key,
+                                   "Leaving unparsed so the tool's own list check rejects it."
+                                   if items_want_object else "Falling back to single-element list.")
+                    if items_want_object:
+                        # items:object (e.g. skill_manage/memory ``operations``): a single string
+                        # element can never satisfy an object-shaped item, so wrapping it just moves
+                        # the failure deeper — into per-item dict access that may not guard its type
+                        # (AttributeError) instead of the tool's own top-level "must be a list"
+                        # check (a clean tool_error). Leave the raw string so that check fires.
+                        continue
                 args[key] = [value]
                 logger.info("coerce_tool_args: wrapped bare string in list for %s.%s", tool_name, key)
                 continue
@@ -86,32 +101,6 @@ def coerce_tool_args(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
                 )
 
     return args
-
-
-def _union_branch_types(schema: dict, root_schema: Any) -> str | list | None:
-    """Branch types of a type-less ``anyOf``/``oneOf`` property as the equivalent ``type`` list.
-
-    A union with no top-level ``type`` (terminal ``notify: anyOf[boolean, array]``, a
-    non-nullable MCP ``Union[bool, list[str]]``) otherwise yields ``expected=None`` and
-    its string-typed values reach the handler uncoerced (#123345). Desugaring to a type
-    list reuses the type-list machinery unchanged, so ``anyOf[X, Y]`` coerces exactly
-    like ``type: [X, Y]``. Returns ``None`` (leave the value alone) when a branch has
-    no plain scalar type (nested union, dangling/cyclic ``$ref``) or any branch accepts
-    ``string``: the string is then already valid and must not be reinterpreted.
-    """
-    for union_key in ("anyOf", "oneOf"):
-        branches = schema.get(union_key)
-        if not isinstance(branches, list) or not branches:
-            continue
-        types: list[str] = []
-        for branch in branches:
-            branch_type = resolve_local_schema_ref(branch, root_schema).get("type") if isinstance(branch, dict) else None
-            if not isinstance(branch_type, str) or branch_type == "string":
-                return None
-            types.append(branch_type)
-        unique = list(dict.fromkeys(types))
-        return unique[0] if len(unique) == 1 else unique
-    return None
 
 
 def _schema_accepts_kind(
@@ -242,42 +231,14 @@ def _coerce_json(value: str, expected_python_type: type):
 
 
 def _coerce_number(value: str, integer_only: bool = False):
-    """Parse *value* as a number; original string on failure, inf/nan, or decimals when integer_only.
-
-    Integer literals are parsed with ``int`` directly so large integers (Discord
-    snowflakes, Telegram ids) keep full precision: a ``float`` round-trip silently
-    corrupts values beyond 2**53. This guards integer branches newly coerced through
-    type-less unions (#123345) and also fixes the pre-existing precision loss for a
-    plain ``type: integer`` (which already corrupted large ids on main). The set of
-    accepted strings is unchanged — ``float`` already accepted underscores and
-    unicode digits.
-    """
-    try:
-        return int(value.strip())
-    except (ValueError, OverflowError):
-        pass
+    """Parse *value* as a number; original string on failure, inf/nan, or decimals when integer_only."""
     try:
         f = float(value)
     except (ValueError, OverflowError):
         return value
     if f != f or f in (float("inf"), float("-inf")):
         return value  # not JSON-serializable
-    if f == int(f):
-        # The float may have rounded ("9007199254740993e0") or underflowed ("1e-500") onto an
-        # integer: return an int only when the literal itself is that exact integer.
-        exact = _exact_integer(value)
-        if exact is not None:
-            return exact
-    return value if integer_only else f
-
-
-def _exact_integer(value: str) -> int | None:
-    """The integer *value* spells exactly (``"1e3"``, ``"2.0"``), or ``None`` when it is not one."""
-    try:
-        d = Decimal(value.strip())
-    except InvalidOperation:
-        return None
-    return int(d) if d.is_finite() and d == d.to_integral_value() else None
+    return int(f) if f == int(f) else value if integer_only else f
 
 
 def _coerce_boolean(value: str):
