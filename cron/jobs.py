@@ -1818,7 +1818,18 @@ def _validate_create_time_model_pin(
     if not resolved_provider:
         return
     from cron.scheduler import _validate_resolved_model
-    _validate_resolved_model(resolved_provider, model, job_id, job_name or job_id)
+    # Cheap, pure string normalization (no network, no credential ladder — safe for this
+    # deliberately-shallow guard): a pin spelled in the aggregator "vendor/model" notation
+    # config.yaml's model.default itself accepts (e.g. "anthropic/claude-sonnet-4") must not
+    # fail this static check on its un-normalized literal when it would resolve and run fine —
+    # mirror what agent_init.py applies to agent.model before the real run (and what the
+    # run-time echo of this guard, cron.scheduler._resolve_cron_agent_setup, now also applies).
+    normalized_model = model
+    with contextlib.suppress(Exception):
+        from hermes_cli.model_normalize import _AGGREGATOR_PROVIDERS, normalize_model_for_provider
+        if resolved_provider not in _AGGREGATOR_PROVIDERS:
+            normalized_model = normalize_model_for_provider(model, resolved_provider) or model
+    _validate_resolved_model(resolved_provider, normalized_model, job_id, job_name or job_id)
 
 
 def create_job(

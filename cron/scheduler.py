@@ -2355,6 +2355,17 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _Cro
 
     setup.runtime, setup.model = _resolve_job_runtime(job, job_id, jc)
     setup.fallback_notice = setup.runtime.pop("_fallback_notice", None)
+    # Normalize a vendor-prefixed model (e.g. "anthropic/claude-sonnet-4", the same notation
+    # config.yaml's model.default accepts) the same way agent_init.py does before constructing
+    # AIAgent (agent.model = normalize_model_for_provider(...)). Without this, a validly
+    # vendor-qualified pin that AIAgent would normalize and run just fine instead fails the
+    # vendor-prefix check below on the UNnormalized string, rejecting a legitimate pin at
+    # create/run time.
+    with contextlib.suppress(Exception):
+        from hermes_cli.model_normalize import _AGGREGATOR_PROVIDERS, normalize_model_for_provider
+        _provider = str(setup.runtime.get("provider") or "")
+        if _provider not in _AGGREGATOR_PROVIDERS:
+            setup.model = normalize_model_for_provider(str(setup.model or ""), _provider)
     # Cheap, no-network sanity check before the agent is even constructed: a model that can't
     # possibly belong to its resolved provider (#2026-11-07 incident — see
     # _validate_resolved_model) must fail loud here instead of retry-looping a 404 three times

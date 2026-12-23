@@ -183,6 +183,13 @@ def record_activation_inputs(stamps: Path, mtimes: dict[str, int], project_root:
         os.utime(stamp, ns=(mtime, mtime))
 
 
+#: This module's own checkout root (``<repo>/pm/environments.py`` -> ``<repo>``), computed
+#: the same way ``tests/home_io_guard.py`` derives its interpreter-prefix allowance
+#: (``Path(__file__).resolve().parent.parent`` from a file one level deeper under the repo).
+#: Used only to recognize "this process's own dev checkout" under test isolation below.
+_OWN_CHECKOUT_ROOT = Path(__file__).resolve().parent.parent
+
+
 def _payload_manifest(root: Path) -> tuple[dict, Path] | None:
     """The manifest of the sealed payload whose tree is the resolved *root*, with the
     payload directory its entries resolve from, or ``None``.
@@ -192,7 +199,23 @@ def _payload_manifest(root: Path) -> tuple[dict, Path] | None:
     Every install asks, so a ``manifest.json`` that some other tool left beside a
     checkout, or one with a mistyped field, must read as "not a payload", never as an
     error. Readers then take each field with ``.get`` and treat an absent one as unset.
+
+    Under test isolation (``HERMES_TEST_ISOLATION``), a lookup for THIS process's own
+    checkout root short-circuits to ``None`` without touching disk. A default install
+    places its checkout inside the real home (``install.sh``: ``INSTALL_DIR=$HERMES_HOME/
+    hermes-agent``), so ``root.parent / "manifest.json"`` for this dev checkout resolves to
+    the REAL ``~/.hermes/manifest.json`` regardless of the test sandbox's redirected
+    ``HERMES_HOME`` - tripping ``tests/home_io_guard.py`` transitively (via import-time
+    ``activate_dependencies()``, subprocess-command classification in
+    ``tests/_fixtures/live_system_guard.py``, etc.) for any test that happens to exercise
+    this path, however unrelated its own subject. Any OTHER root (a test's own
+    ``tmp_path`` payload fixture) still reads for real: this sandbox never ships a sealed
+    deployment manifest beside its own dev checkout, so the short-circuit changes no real
+    behavior outside tests, only avoids reading real host state on the one path tests
+    cannot (and should not) virtualize.
     """
+    if os.environ.get("HERMES_TEST_ISOLATION") and root == _OWN_CHECKOUT_ROOT:
+        return None
     for path in (root.parent / "manifest.json", root / "manifest.json"):
         try:
             manifest = json.loads(path.read_text(encoding="utf-8-sig"))
