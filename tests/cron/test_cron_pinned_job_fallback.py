@@ -71,16 +71,36 @@ _CONFIG = (
 )
 _CHAIN = [{"provider": "openrouter", "model": "z-ai/glm-5.2"}]
 
+# A provider-ONLY pin (provider set, model left None) inherits the model half of the pair from
+# cron.model / model.default (``_load_cron_job_config``'s documented precedence: per-job pin >
+# cron.model > the main agent model). Provider and model are resolved on two independent
+# precedence chains by design (see that function's and ``_resolve_job_runtime``'s docstrings, and
+# the CLI's ``--provider`` help: "paired with --model") — nothing stops them from landing on an
+# inconsistent pair, which is exactly what ``_validate_resolved_model`` exists to catch. ``_CONFIG``'s
+# global default (an OpenAI-Codex-family id) is realistic for the OTHER pin shapes and for the
+# unpinned-job fallback-chain tests below, but it is not a model Anthropic ever serves, so a job
+# that pins provider="anthropic" alone and inherits it is a genuine config mismatch, not a pinning
+# bug. Use a provider-consistent default here so the provider-only case exercises the real
+# inheritance path instead of a mismatch the validator is supposed to refuse.
+_ANTHROPIC_CONFIG = (
+    "model:\n"
+    "  default: claude-sonnet-5\n"
+    "  provider: anthropic\n"
+    "fallback_providers:\n"
+    "  - provider: openrouter\n"
+    "    model: z-ai/glm-5.2\n"
+)
+
 
 def _runtime(provider):
     return {"api_key": "k", "base_url": "https://example.invalid/v1", "provider": provider,
             "api_mode": "chat_completions"}
 
 
-def _run(tmp_path, job, *, primary_error=None):
+def _run(tmp_path, job, *, primary_error=None, config=_CONFIG):
     """Run *job*; the primary resolve raises *primary_error* (if any), fallback entries succeed.
     Returns ``(success, error, requested providers, AIAgent kwargs — {} when never built)``."""
-    (tmp_path / "config.yaml").write_text(_CONFIG, encoding="utf-8")
+    (tmp_path / "config.yaml").write_text(config, encoding="utf-8")
     requested = []
 
     def resolve(**kwargs):
@@ -168,7 +188,10 @@ def test_resolve_job_runtime_walks_the_chain_for_an_unpinned_job():
 
 @pytest.mark.parametrize("pin", PINS)
 def test_pinned_job_agent_gets_no_runtime_fallback_ladder(tmp_path, pin):
-    success, error, _requested, agent_kwargs = _run(tmp_path, _job(**pin))
+    # "provider-only" inherits its model from the global default (see _ANTHROPIC_CONFIG above):
+    # give it one that actually belongs to the pinned provider so the run can genuinely succeed.
+    config = _ANTHROPIC_CONFIG if pin.get("provider") == "anthropic" and not pin.get("model") else _CONFIG
+    success, error, _requested, agent_kwargs = _run(tmp_path, _job(**pin), config=config)
     assert (success, error) == (True, None)
     assert agent_kwargs["fallback_model"] is None
 

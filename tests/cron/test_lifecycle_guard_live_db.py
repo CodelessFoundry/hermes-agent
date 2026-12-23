@@ -86,8 +86,15 @@ def test_isolated_read_does_not_drop_locks_when_connection_opens_after_check(tmp
             conn = connect_tracked(db, timeout=0)
             conn.execute("BEGIN EXCLUSIVE")
             release.set()
+            # `db` is a real SQLite file, so its header always matches the reader's own
+            # binary-magic sniff (script_reader.BINARY_MAGICS): it is data, never a script,
+            # and the isolated read reports SKIP (`text=None, unsafe=False`), same as
+            # test_offline_oversized_sqlite_file_is_not_a_referenced_script. What this test
+            # cares about is that result(timeout=5) returns at all (the concurrent EXCLUSIVE
+            # lock below does not block/hang the isolated read) and reports unsafe=False (not
+            # the live-connection/time-limit refusal paths) -- not the specific tag.
             text, unsafe = pending_read.result(timeout=5)
-            assert not unsafe and text is not None and text.startswith("SQLite format 3")
+            assert text is None and unsafe is False
             subprocess.run(
                 [sys.executable, "-c", """
 import sqlite3, sys
