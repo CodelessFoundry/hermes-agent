@@ -322,15 +322,19 @@ async def _download_media(
             return destination
         except Exception as e:
             last_error = e
+            # str(e) is empty for some httpx/httpcore transport errors (e.g. bare
+            # ConnectError/ReadError/RemoteProtocolError raised with no message), which would
+            # otherwise leave the log line with zero diagnostic content past the trailing colon.
+            err_repr = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
             if attempt >= max_retries - 1 or (not retry_all and not _is_retryable_download_error(e)):
                 logger.error("%s download failed after %s attempt(s): %s",
-                             media_label, attempt + 1, str(e)[:100], exc_info=True)
+                             media_label, attempt + 1, err_repr[:100], exc_info=True)
                 if not retry_all:
                     raise
                 break
             wait_time = 2 ** (attempt + 1)
             logger.warning("%s download failed (attempt %s/%s): %s",
-                           media_label, attempt + 1, max_retries, str(e)[:50])
+                           media_label, attempt + 1, max_retries, err_repr[:80])
             if not retry_all:
                 logger.warning("Retrying in %ss...", wait_time)
             await asyncio.sleep(wait_time)

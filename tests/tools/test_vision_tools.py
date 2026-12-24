@@ -202,6 +202,51 @@ class TestErrorLoggingExcInfo:
             assert error_records[0].exc_info is not None
 
     @pytest.mark.asyncio
+    async def test_download_failure_with_empty_str_logs_exception_type(self, tmp_path, caplog):
+        """Some httpx/httpcore transport errors (bare ConnectError/ReadError/
+        RemoteProtocolError) raise with an empty str(e). The logged message must still
+        carry the exception class name so a genuinely exhausted retry stays owner-actionable
+        instead of trailing off after a bare colon."""
+        from tools.vision_tools import _download_image
+
+        class _BlankConnectError(ConnectionError):
+            def __str__(self):
+                return ""
+
+        assert str(_BlankConnectError()) == ""  # sanity check on the fixture itself
+
+        with patch("tools.vision_tools.httpx.AsyncClient") as mock_client_cls:
+            mock_client = MagicMock()
+            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+            mock_client.__aexit__ = AsyncMock(return_value=False)
+            mock_client.stream.side_effect = _BlankConnectError()
+            mock_client_cls.return_value = mock_client
+
+            dest = tmp_path / "image.jpg"
+            with (
+                caplog.at_level(logging.WARNING, logger="tools.vision_tools"),
+                pytest.raises(_BlankConnectError),
+            ):
+                # max_retries=2 so attempt 0 hits the non-terminal `logger.warning`
+                # branch (retryable, not yet exhausted) before attempt 1 exhausts it.
+                await _download_image(
+                    "https://example.com/img.jpg", dest, max_retries=2
+                )
+
+            warning_records = [
+                r for r in caplog.records
+                if r.levelno == logging.WARNING and "download failed" in r.getMessage()
+            ]
+            error_records = [r for r in caplog.records if r.levelno >= logging.ERROR]
+            assert len(warning_records) >= 1
+            assert len(error_records) >= 1
+            for record in warning_records + error_records:
+                message = record.getMessage()
+                # Must not trail off into a bare colon with nothing after it.
+                assert message.strip()[-1] != ":"
+                assert "_BlankConnectError" in message
+
+    @pytest.mark.asyncio
     async def test_cleanup_error_logs_exc_info(self, tmp_path, caplog):
         """Temp file cleanup failure should log warning with exc_info."""
         # A data: URL resolves to bytes without any network, materializes to a
