@@ -192,6 +192,36 @@ try:
 except ImportError:  # pragma: no cover - starlette is a required install path
     _WebSocketDisconnect = Exception  # type: ignore[assignment]
 
+# Starlette's OWN internal state-machine guard (a RuntimeError subclass, NOT _WebSocketDisconnect),
+# raised by receive_text()/receive_bytes()/send() whenever ``application_state`` already flipped to
+# DISCONNECTED before this call got scheduled — e.g. a concurrent write already saw the peer gone.
+# Same benign race as _WebSocketDisconnect, just a different exception shape; never classified before
+# t_697c53c8 (26 Dec 2026), so every receive on an already-dead socket paged ERROR with a full
+# traceback even though handle_ws's disconnect teardown already runs regardless.
+try:
+    from starlette.websockets import WebSocketDisconnected as _WebSocketDisconnected
+except ImportError:  # pragma: no cover - starlette is a required install path
+    class _WebSocketDisconnected(Exception):  # never raised: unreachable sentinel, not bare Exception
+        """Placeholder so isinstance checks below never spuriously match on an old starlette without
+        this class, instead of falling back to bare ``Exception`` (which would match everything)."""
+
+
+def _is_benign_disconnect_error(exc: Exception) -> bool:
+    """True for the shapes a send OR receive races a client disconnect into — the client already
+    left (``WebSocketDisconnect``), Starlette's own "not connected" guard (``WebSocketDisconnected``,
+    covers both send() after close and receive_text()/receive_bytes() on an already-dead socket), or
+    the ASGI server already tore the socket down before this send got scheduled (a ``RuntimeError``
+    from uvicorn's "message after close" guard). All mean exactly the same thing operationally: the
+    peer is gone, there is nothing left to deliver to or read from, and the existing ``handle_ws``
+    disconnect teardown (session detach/reap) already runs independently of this one failed call.
+    Routine, not actionable — anything else (a real transport fault, a bug) stays at WARNING/ERROR.
+    See t_ee5439b9 / t_326d18e6 (repeatedly re-landed after a branch-divergence reset or a later
+    ``hermes update`` merge dropped it from the deployed checkout — most recently t_697c53c8, 26 Dec
+    2026, which also added the ``WebSocketDisconnected`` / receive-side half of this classifier)."""
+    if isinstance(exc, (_WebSocketDisconnect, _WebSocketDisconnected)):
+        return True
+    return isinstance(exc, RuntimeError) and "websocket.send" in str(exc) and "close" in str(exc)
+
 
 class WSTransport:
     """Per-connection WS transport. ``write`` is safe from any thread *other than* the loop thread owning the
@@ -224,6 +254,12 @@ class WSTransport:
         #: The served profile home whose skin this peer follows (None = the launch home); see change_watcher.
         self.skin_home: str | None = None
         self._closed = False
+        #: True once ``_closed`` latched specifically because the peer was already gone (benign
+        #: disconnect race — see ``_is_benign_disconnect_error``). Callers that need to log a
+        #: failed send/receive (the ready-frame check, ``_WSDispatchLanes.reply``, and handle_ws's
+        #: own receive loop) consult this so a routine lost race doesn't get escalated past what
+        #: ``_safe_send_many`` itself already logged for it.
+        self._closed_benign = False
         # Token-coalescing buffer. The lock guards the buffer + "armed" flag against worker threads
         # calling write(); the timer handle is only ever touched on the loop thread.
         self._token_lock = threading.Lock()
@@ -311,6 +347,12 @@ class WSTransport:
         return self._closed
 
     @property
+    def closed_benign(self) -> bool:
+        """True if the socket latched closed because the peer was already gone (benign disconnect
+        race), as opposed to a real transport fault. Only meaningful once ``closed`` is True."""
+        return self._closed_benign
+
+    @property
     def ws(self) -> Any:
         """The WebSocket this transport writes to (what sign-out tracks a browser tab by)."""
         return self._ws
@@ -376,7 +418,16 @@ class WSTransport:
                 except Exception as exc:
                     # Latch while holding the writer lock so queued batches observe the failure first.
                     self._closed = True
-                    _log.warning("ws send failed peer=%s error_type=%s error=%s", self._peer, type(exc).__name__, exc)
+                    self._closed_benign = _is_benign_disconnect_error(exc)
+                    if self._closed_benign:
+                        # Routine: the client already left (handle_ws's own receive-side teardown
+                        # handles session detach/reap independently of this send failing). Keep the
+                        # signal at DEBUG instead of paging WARNING-level monitors for every reload/
+                        # tab-close — see t_ee5439b9 / t_326d18e6.
+                        _log.debug("ws send skipped (peer already disconnected) peer=%s error_type=%s",
+                                   self._peer, type(exc).__name__)
+                    else:
+                        _log.warning("ws send failed peer=%s error_type=%s error=%s", self._peer, type(exc).__name__, exc)
                     return
 
     def close(self) -> None:  # loop thread (handle_ws finally), so the TimerHandle is safe
@@ -609,13 +660,18 @@ class _WSDispatchLanes:
             self.send_failed.set_result(None)
 
     async def reply(self, frame: dict, reason: str, msg: str, *args: Any) -> None:
-        """write_async; on failure record *reason* (never over a stall), log *msg* and raise _SendFailed."""
+        """write_async; on failure record *reason* (never over a stall). Logs *msg* at DEBUG when the
+        transport already classified the failure as a benign disconnect race (``WSTransport.closed_benign``),
+        else WARNING unchanged — then raises _SendFailed either way."""
         assert self.transport is not None
         if not await self.transport.write_async(frame):
             if not self.lane_stalled:
                 self.disconnect_reason = reason
             self.send_failures += 1
-            _log.warning(msg, *args)
+            if self.transport.closed_benign:
+                _log.debug("reply skipped (peer already disconnected): " + msg, *args)
+            else:
+                _log.warning(msg, *args)
             raise _SendFailed
 
     @staticmethod
@@ -1028,7 +1084,10 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         if not ready_ok:
             lanes.disconnect_reason = "ready_send_failed"
             lanes.send_failures += 1
-            _log.error("ws ready frame send failed peer=%s", peer)
+            if transport.closed_benign:
+                _log.debug("ws ready frame send skipped (peer already disconnected) peer=%s", peer)
+            else:
+                _log.error("ws ready frame send failed peer=%s", peer)
             return
 
         lanes.start()
@@ -1042,9 +1101,17 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
             except _WebSocketDisconnect as exc:
                 lanes.disconnect_reason = f"client_disconnect(code={getattr(exc, 'code', None)},reason={getattr(exc, 'reason', None)})"
                 break
-            except Exception:
+            except Exception as exc:
                 lanes.disconnect_reason = "receive_failed"
-                _log.exception("ws receive failed peer=%s", peer)
+                if _is_benign_disconnect_error(exc):
+                    # Starlette's own "not connected" guard (WebSocketDisconnected) fires when a
+                    # concurrent send already saw the peer gone and flipped application_state —
+                    # same benign race _safe_send_many/reply already downgrade, just hitting the
+                    # read side. See t_697c53c8 (26 Dec 2026): never classified before this.
+                    _log.debug("ws receive skipped (peer already disconnected) peer=%s error_type=%s",
+                               peer, type(exc).__name__)
+                else:
+                    _log.exception("ws receive failed peer=%s", peer)
                 break
             line = raw.strip()
             if not line:
