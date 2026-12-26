@@ -188,7 +188,7 @@
     },
     {
       "name": "bot_relay.deliver",
-      "summary": "Deliver a relayed DM into a Bot Chat on this gateway and return the one-turn reply (blocking).",
+      "summary": "Deliver a relayed DM into a Bot Chat on this gateway and return its full delivery receipt (blocking).",
       "params": [
         {
           "name": "params",
@@ -7763,8 +7763,20 @@
       },
       "BotRelayDeliverParams": {
         "additionalProperties": false,
-        "description": "``profile`` here is the TARGET profile on this gateway (also what the desktop route wrapper adds).",
+        "description": "``profile`` here is the TARGET profile on this gateway (also what the desktop route wrapper adds).\n``id`` is the envelope's stable delivery id (``methods_bot_relay.py::_delivery_id``): absent or\nmalformed is a typed ``invalid_params`` refusal from the handler itself, not a schema rejection,\nso it stays optional here \u2014 the same id resent carries no second envelope.",
         "properties": {
+          "id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Id"
+          },
           "profile": {
             "title": "Profile",
             "type": "string"
@@ -7819,14 +7831,119 @@
       },
       "BotRelayDeliverResult": {
         "additionalProperties": false,
+        "description": "The delivery's full receipt (``gateway/session_bot.py::deliver`` / ``_result`` /\n``_refused_answer``), not merely its reply \u2014 the Desktop relay (``relay.ts::RelayDeliverResult``)\nbranches on ``status``/``delivery_id``/``admission_id``/``refused`` to decide whether this\nanswers the envelope it sent or must stay retained for recovery. ``status``/``delivery_id``/\n``profile_home``/``session_id``/``message`` always ride along; ``target_state`` rides along on\nevery real delivery too, but stays optional so a test can validate the admission/refusal rule in\nisolation. The rest are present once known: ``admission_id`` once the turn is admitted, ``reply``\nonce it has one, ``retry_admission_id``/``error``/``reason`` on a failed admission, ``refused``\nonly on a terminal pre-admission refusal.",
         "properties": {
-          "reply": {
-            "title": "Reply",
+          "status": {
+            "title": "Status",
             "type": "string"
+          },
+          "delivery_id": {
+            "title": "Delivery Id",
+            "type": "string"
+          },
+          "profile_home": {
+            "title": "Profile Home",
+            "type": "string"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "target_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Target State"
+          },
+          "reply": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reply"
+          },
+          "admission_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Admission Id"
+          },
+          "retry_admission_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Retry Admission Id"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Error"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reason"
+          },
+          "refused": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Refused"
           }
         },
         "required": [
-          "reply"
+          "status",
+          "delivery_id",
+          "profile_home",
+          "session_id",
+          "message"
         ],
         "title": "BotRelayDeliverResult",
         "type": "object"

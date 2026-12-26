@@ -9,6 +9,8 @@ Handlers: ``tui_gateway/methods_groups.py``, ``tui_gateway/methods_bot_relay.py`
 
 from __future__ import annotations
 
+from pydantic import model_validator
+
 from .base import JsonValue, Params, Result, WireEnum
 from .common import OkResult, OpenModel, ProfileParams
 from .registry import method
@@ -554,8 +556,12 @@ method("bot_relay.outbox.drain", params=BotRelayOutboxDrainParams, result=BotRel
 
 
 class BotRelayDeliverParams(Params):
-    """``profile`` here is the TARGET profile on this gateway (also what the desktop route wrapper adds)."""
+    """``profile`` here is the TARGET profile on this gateway (also what the desktop route wrapper adds).
+    ``id`` is the envelope's stable delivery id (``methods_bot_relay.py::_delivery_id``): absent or
+    malformed is a typed ``invalid_params`` refusal from the handler itself, not a schema rejection,
+    so it stays optional here — the same id resent carries no second envelope."""
 
+    id: str | None = None
     profile: str
     message: str
     from_profile: str | None = None
@@ -564,11 +570,40 @@ class BotRelayDeliverParams(Params):
 
 
 class BotRelayDeliverResult(Result):
-    reply: str
+    """The delivery's full receipt (``gateway/session_bot.py::deliver`` / ``_result`` /
+    ``_refused_answer``), not merely its reply — the Desktop relay (``relay.ts::RelayDeliverResult``)
+    branches on ``status``/``delivery_id``/``admission_id``/``refused`` to decide whether this
+    answers the envelope it sent or must stay retained for recovery. ``status``/``delivery_id``/
+    ``profile_home``/``session_id``/``message`` always ride along; ``target_state`` rides along on
+    every real delivery too, but stays optional so a test can validate the admission/refusal rule in
+    isolation. The rest are present once known: ``admission_id`` once the turn is admitted, ``reply``
+    once it has one, ``retry_admission_id``/``error``/``reason`` on a failed admission, ``refused``
+    only on a terminal pre-admission refusal."""
+
+    status: str
+    delivery_id: str
+    profile_home: str
+    session_id: str
+    message: str
+    target_state: str | None = None
+    reply: str | None = None
+    admission_id: str | None = None
+    retry_admission_id: str | None = None
+    error: str | None = None
+    reason: str | None = None
+    refused: bool | None = None
+
+    @model_validator(mode="after")
+    def _names_its_admission_or_is_refused(self) -> "BotRelayDeliverResult":
+        refused_failure = self.refused is True and self.status == "failed"
+        if bool(self.admission_id) == refused_failure:
+            raise ValueError(
+                "a delivery receipt either names its admission or is a refused failure, never both or neither")
+        return self
 
 
 method("bot_relay.deliver", params=BotRelayDeliverParams, result=BotRelayDeliverResult,
-       doc="Deliver a relayed DM into a Bot Chat on this gateway and return the one-turn reply (blocking).")
+       doc="Deliver a relayed DM into a Bot Chat on this gateway and return its full delivery receipt (blocking).")
 
 
 class BotRelayReplyParams(ProfileParams):

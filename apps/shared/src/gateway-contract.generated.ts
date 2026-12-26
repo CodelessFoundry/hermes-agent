@@ -1973,16 +1973,29 @@ export interface RelayEnvelope {
   message: string
   [key: string]: unknown
 }
-/** ``profile`` here is the TARGET profile on this gateway (also what the desktop route wrapper adds). */
+/** ``profile`` here is the TARGET profile on this gateway (also what the desktop route wrapper adds). ``id`` is the envelope's stable delivery id (``methods_bot_relay.py::_delivery_id``): absent or malformed is a typed ``invalid_params`` refusal from the handler itself, not a schema rejection, so it stays optional here — the same id resent carries no second envelope. */
 export interface BotRelayDeliverParams {
+  id?: string | null
   profile: string
   message: string
   from_profile?: string | null
   from_handle?: string | null
   from_connection?: string | null
 }
+/** The delivery's full receipt (``gateway/session_bot.py::deliver`` / ``_result`` / ``_refused_answer``), not merely its reply — the Desktop relay (``relay.ts::RelayDeliverResult``) branches on ``status``/``delivery_id``/``admission_id``/``refused`` to decide whether this answers the envelope it sent or must stay retained for recovery. ``status``/``delivery_id``/ ``profile_home``/``session_id``/``message`` always ride along; ``target_state`` rides along on every real delivery too, but stays optional so a test can validate the admission/refusal rule in isolation. The rest are present once known: ``admission_id`` once the turn is admitted, ``reply`` once it has one, ``retry_admission_id``/``error``/``reason`` on a failed admission, ``refused`` only on a terminal pre-admission refusal. */
 export interface BotRelayDeliverResult {
-  reply: string
+  status: string
+  delivery_id: string
+  profile_home: string
+  session_id: string
+  message: string
+  target_state?: string | null
+  reply?: string | null
+  admission_id?: string | null
+  retry_admission_id?: string | null
+  error?: string | null
+  reason?: string | null
+  refused?: boolean | null
 }
 export interface BotRelayReplyParams {
   profile?: string | null
@@ -6842,7 +6855,7 @@ export interface RpcMethods {
   'billing.state': { params: ProfileParams; result: BillingStateResult }
   /** Run the billing:manage device flow; the URL/code arrive via billing.step_up.verification. */
   'billing.step_up': { params: BillingStepUpParams; result: BillingStepUpResult }
-  /** Deliver a relayed DM into a Bot Chat on this gateway and return the one-turn reply (blocking). */
+  /** Deliver a relayed DM into a Bot Chat on this gateway and return its full delivery receipt (blocking). */
   'bot_relay.deliver': { params: BotRelayDeliverParams; result: BotRelayDeliverResult }
   /** Atomically claim every pending cross-connection envelope queued on this gateway. */
   'bot_relay.outbox.drain': { params: BotRelayOutboxDrainParams; result: BotRelayOutboxDrainResult }
