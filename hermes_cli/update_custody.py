@@ -330,12 +330,31 @@ _GIT_LOCATION_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FI
 
 def run_git(git_cmd: Sequence[str], args: Sequence[str], **kwargs) -> subprocess.CompletedProcess:
     """THE updater git runner: custody config in argv, the lock fd only into local mutators,
-    Windows job binding inside an update. ``kwargs`` are ``subprocess.run``'s."""
+    Windows job binding inside an update. ``kwargs`` are ``subprocess.run``'s.
+
+    Every spawn self-identifies to the live checkout's ``.git/hooks/reference-transaction``
+    backstop via ``HERMES_LIVE_CHECKOUT_OVERRIDE`` (t_27e05708, round 8). That hook fails
+    closed on any HEAD/refs/heads/* move in the live checkout's primary worktree with no
+    recognised exemption; `hermes update`'s own internal recovery paths
+    (``_reconcile_diverged_checkout``'s reset-to-remote, ``_roll_back_broken_update``'s
+    syntax-rollback ``update-ref``/``reset --hard``) are real, sanctioned ref-writes that
+    carry neither a tagged release nor the terminal-tool marker. Round 7 set this var only in
+    ``update_cmd.py``'s own ``_git_run`` wrapper; round 7's review found a SECOND wrapper
+    (``update_cmd_git.py``'s own ``_git_run``, used for the custody-policy stash/reset-hard
+    path) that calls this function directly without setting it, so those spawns still blocked
+    under the live hook (`git stash` / `reset --hard HEAD` reproduced blocking for real).
+    Setting it ONCE here -- the one choke point every updater git spawn funnels through,
+    confirmed by grep across ``hermes_cli/`` (21 call sites) -- is the fix a THIRD wrapper
+    can't quietly reopen the same gap under. ``setdefault``, not an overwrite: a caller that
+    already supplied its own reason string keeps it. No-op everywhere else: the hook only
+    ever looks at this var for a SENSITIVE transaction in the live checkout's primary
+    worktree; every read-only and non-live-checkout git call ignores it."""
     # An inherited GIT_DIR/GIT_WORK_TREE points every stash/reset/clean at the user's other repo
     # instead of the checkout the caller's cwd names (#146032).
     env = dict(os.environ if kwargs.get("env") is None else kwargs["env"])
     for key in _GIT_LOCATION_ENV:
         env.pop(key, None)
+    env.setdefault("HERMES_LIVE_CHECKOUT_OVERRIDE", "hermes update (update_custody.run_git)")
     kwargs["env"] = env
     argv = git_argv(git_cmd, args)
     mutator = is_local_mutator(argv[1:])

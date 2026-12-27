@@ -287,20 +287,21 @@ def _git_run(git_cmd, args, cwd=None, *, check=False, network=False):
     own gateway process share the same ancestry tree, so ancestry alone cannot tell the two apart --
     see the t_27e05708 writeup for why that path was rejected). No-op everywhere else: the env var
     only ever matters to a SENSITIVE transaction in the live checkout's primary worktree; every
-    read-only and non-live-checkout git call ignores it."""
+    read-only and non-live-checkout git call ignores it.
+
+    ROUND 8 (t_27e05708): the self-identification itself moved to
+    ``update_custody.run_git`` -- the ONE choke point every updater git spawn funnels
+    through (this function's own call below, AND ``update_cmd_git.py``'s parallel
+    ``_git_run`` wrapper, AND anything else that calls ``run_git`` directly). Setting it
+    here too was round 7's own gap: it covered only THIS wrapper, leaving
+    ``update_cmd_git.py``'s stash/reset-hard path uncovered (review round 7 reproduced
+    `git stash` and `reset --hard HEAD` blocking under the live hook as a direct result).
+    See ``update_custody.run_git`` for the fix and its own docstring."""
     from hermes_cli._subprocess_compat import windows_hide_flags
     # ``_no_prompt_git_kwargs()`` already carries the hide flags for network
     # calls, so layer them instead of passing the keyword twice.
     spawn_kwargs = {"timeout": NETWORK_GIT_TIMEOUT_SECONDS, **_no_prompt_git_kwargs()} if network else {}
     spawn_kwargs.setdefault("creationflags", windows_hide_flags())
-    # MERGE, not setdefault: the network path's `_no_prompt_git_kwargs()` already supplies its
-    # own `env` (GIT_SSL_CAINFO, GIT_TERMINAL_PROMPT=0, ...) -- a bare setdefault would silently
-    # skip adding this var whenever that key is already present, exactly the kind of "only works
-    # for the local-mutator half of the calls" gap this round's own review keeps finding.
-    existing_env = spawn_kwargs.get("env")
-    env_base: dict = dict(existing_env) if isinstance(existing_env, dict) else dict(os.environ)
-    env_base["HERMES_LIVE_CHECKOUT_OVERRIDE"] = "hermes update (_git_run)"
-    spawn_kwargs["env"] = env_base
     from hermes_cli.update_custody import run_git
 
     # The one custody policy (R2): local mutators keep the update's checkout lock fd, network
