@@ -7,9 +7,9 @@ os.environ["HERMES_HOME"] = tempfile.mkdtemp(prefix="hh-")
 os.environ["HERMES_STREAM_RETRIES"] = "0"
 
 from run_agent import AIAgent
-import tools.delegate_tool as dt
-import tools.delegate_tool_dispatch as dd
-from tools.process_registry import process_registry
+import agent.subagents.spawn as dt
+import agent.subagents.batch as dd
+from terminal_backends.process_registry import process_registry
 
 parent = AIAgent(api_key="k", base_url="https://example.com/v1", provider="test-provider", model="test/model",
                  quiet_mode=True, skip_context_files=True, skip_memory=True)
@@ -25,9 +25,11 @@ def fake_run_child(self, idx, task, child):
 dd._Batch.run_child = fake_run_child
 
 # Background dispatch requires an async-capable session; emulate a CLI session key.
-import tools.async_delegation as ad
+import agent.subagents.background as ad
 t0 = time.time()
-out = dt.delegate_task(tasks=[{"goal": "fail fast on a simulated 401 error"}, {"goal": "slow successful worker number one"}, {"goal": "slow successful worker number two"}], background=True, parent_agent=parent)
+out = dt.delegate_task(# Grouped: siblings share ONE final result, so a dead sibling would otherwise wait for the slowest. (Ungrouped tasks are
+# their own async unit since the per-group split landed on main and already report as they finish.)
+tasks=[{"goal": "fail fast on a simulated 401 error", "group": "g"}, {"goal": "slow successful worker number one", "group": "g"}, {"goal": "slow successful worker number two", "group": "g"}], background=True, parent_agent=parent)
 print("dispatch:", json.dumps(json.loads(out))[:160])
 seen = []
 deadline = time.time() + 30

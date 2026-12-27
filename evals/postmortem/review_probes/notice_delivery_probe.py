@@ -8,16 +8,18 @@ import os, sys, tempfile, socket, json, time, threading, queue, asyncio
 from pathlib import Path
 from types import SimpleNamespace
 from collections import OrderedDict
+from collections.abc import Callable
+from typing import cast
 root=Path(sys.argv[1]).resolve(); sys.path.insert(0,str(root))
 for key in list(os.environ):
     if key.startswith('HERMES_') or any(s in key for s in ('API_KEY','TOKEN','SECRET')):
         os.environ.pop(key,None)
 os.environ['HERMES_HOME']=tempfile.mkdtemp(prefix='notice-review-')
 socket.socket.connect=lambda *a,**k: (_ for _ in ()).throw(RuntimeError('network forbidden'))
-import tools.async_delegation as ad
-import tools.delegate_tool_dispatch as dd
-from tools.process_registry import process_registry as reg
-from tools.process_registry_notifications import format_process_notification
+import agent.subagents.background as ad
+import agent.subagents.batch as dd
+from terminal_backends.process_registry import process_registry as reg
+from agent.completion_notices.rendering import format_process_notification
 from gateway.run_notifications import GatewayNotificationsMixin
 assert Path(ad.__file__).is_relative_to(root)
 assert Path(dd.__file__).is_relative_to(root)
@@ -35,17 +37,21 @@ class Sink(GatewayNotificationsMixin):
         return True
 
 def batch_run(did, gates):
-    tasks=[{'goal':f'worker task {i}'} for i in range(3)]
+    tasks=[{'goal':f'worker task {i}','group':'g'} for i in range(3)]  # grouped: one shared final, so the early notice matters
     children=[(i,t,SimpleNamespace()) for i,t in enumerate(tasks)]
     b=dd._Batch(tasks,children,SimpleNamespace(quiet_mode=True),{'model':'offline'},None,'leaf',3,did,[],[], '', '',None,None,time.monotonic())
+    # Since the per-group split on main, a detached unit carries its registry id; the notice keys on it.
+    if hasattr(b,'unit_id'): b.unit_id=did; b.group='g'
     def child(i,t,c):
         assert gates[i].wait(15)
         return {'task_index':i,'status':'error' if i<2 else 'completed','error':'offline failure' if i<2 else None,'summary':None if i<2 else 'FINISHED_SUCCESS','duration_seconds':0.1}
     b.run_child=child
     results=[]
-    kwargs={'honor_parent_interrupt':False}
-    if 'detached' in __import__('inspect').signature(dd._run_children_parallel).parameters: kwargs['detached']=True
-    dd._run_children_parallel(b,results,**kwargs)
+    run=cast(Callable[..., None],dd._run_children_parallel)  # its signature differs across the roots this probe runs on
+    if 'detached' in __import__('inspect').signature(run).parameters:  # older roots: run the unit as detached
+        run(b,results,honor_parent_interrupt=False,detached=True)
+    else:
+        run(b,results,honor_parent_interrupt=False)
     return {'results':results,'total_duration_seconds':1}
 
 def start(did):
