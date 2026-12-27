@@ -192,18 +192,35 @@ try:
 except ImportError:  # pragma: no cover - starlette is a required install path
     _WebSocketDisconnect = Exception  # type: ignore[assignment]
 
+# Starlette's OWN internal state-machine guard (a RuntimeError subclass, NOT _WebSocketDisconnect),
+# raised by receive_text()/receive_bytes()/send() whenever ``application_state`` already flipped to
+# DISCONNECTED before this call got scheduled — e.g. a concurrent write already saw the peer gone.
+# Same benign race as _WebSocketDisconnect, just a different exception shape; never classified before
+# t_697c53c8 (26 Dec 2026), so every receive on an already-dead socket paged ERROR with a full
+# traceback even though handle_ws's disconnect teardown already runs regardless.
+try:
+    from starlette.websockets import WebSocketDisconnected as _WebSocketDisconnected
+except ImportError:  # pragma: no cover - starlette is a required install path
+    class _WebSocketDisconnected(Exception):  # never raised: unreachable sentinel, not bare Exception
+        """Placeholder so isinstance checks below never spuriously match on an old starlette without
+        this class, instead of falling back to bare ``Exception`` (which would match everything)."""
+
 
 def _is_benign_disconnect_send_error(exc: Exception) -> bool:
-    """True for the two shapes a send races a client disconnect into — the client already
-    left (``WebSocketDisconnect``), or the ASGI server already tore the socket down before this
-    send got scheduled (``RuntimeError`` from Starlette/uvicorn's "message after close" guard).
-    Both mean exactly the same thing operationally: the peer is gone, there is nothing left to
-    deliver to, and the existing ``handle_ws`` disconnect teardown (session detach/reap) already
-    runs independently of this send. Routine, not actionable — anything else (a real transport
-    fault, a bug) stays at WARNING. See t_ee5439b9 (re-landed t_326d18e6 after a branch-divergence
-    reset dropped it from the deployed checkout) and t_3366ecde/t_fcd8e032 (other callers of this
-    same verdict)."""
-    if isinstance(exc, _WebSocketDisconnect):
+    """True for the shapes a send OR receive races a client disconnect into — the client already
+    left (``WebSocketDisconnect``), Starlette's own "not connected" guard (``WebSocketDisconnected``,
+    covers both send() after close and receive_text()/receive_bytes() on an already-dead socket), or
+    the ASGI server already tore the socket down before this send got scheduled (a ``RuntimeError``
+    from Starlette/uvicorn's "message after close" guard). All mean exactly the same thing
+    operationally: the peer is gone, there is nothing left to deliver to or read from, and the
+    existing ``handle_ws`` disconnect teardown (session detach/reap) already runs independently of
+    this one failed call. Routine, not actionable — anything else (a real transport fault, a bug)
+    stays at WARNING/ERROR. See t_ee5439b9 / t_326d18e6 (repeatedly re-landed after a
+    branch-divergence reset or a later ``hermes update`` merge dropped it from the deployed
+    checkout — most recently t_697c53c8, 26 Dec 2026, which also added the ``WebSocketDisconnected``
+    / receive-side half of this classifier) and t_3366ecde/t_fcd8e032 (other callers of this same
+    verdict)."""
+    if isinstance(exc, (_WebSocketDisconnect, _WebSocketDisconnected)):
         return True
     return isinstance(exc, RuntimeError) and "websocket.send" in str(exc) and "close" in str(exc)
 
@@ -1108,9 +1125,17 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
             except _WebSocketDisconnect as exc:
                 lanes.disconnect_reason = f"client_disconnect(code={getattr(exc, 'code', None)},reason={getattr(exc, 'reason', None)})"
                 break
-            except Exception:
+            except Exception as exc:
                 lanes.disconnect_reason = "receive_failed"
-                _log.exception("ws receive failed peer=%s", peer)
+                if _is_benign_disconnect_send_error(exc):
+                    # Starlette's own "not connected" guard (WebSocketDisconnected) fires when a
+                    # concurrent send already saw the peer gone and flipped application_state —
+                    # same benign race _safe_send_many/reply already downgrade, just hitting the
+                    # read side. See t_697c53c8 (26 Dec 2026): never classified before this.
+                    _log.debug("ws receive skipped (peer already disconnected) peer=%s error_type=%s",
+                               peer, type(exc).__name__)
+                else:
+                    _log.exception("ws receive failed peer=%s", peer)
                 break
             line = raw.strip()
             if not line:
