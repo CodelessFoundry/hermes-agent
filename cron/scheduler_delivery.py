@@ -1181,7 +1181,7 @@ def refresh_queued_bot_chat_deliveries(job: dict) -> Optional[dict]:
     queued = job.get("last_delivery_queued")
     if not isinstance(queued, dict) or not queued:
         return None
-    from tools.bot_live_delivery import read_delivery_result
+    from bots.live_delivery import read_delivery_result
 
     still_queued: dict = {}
     settle_errors: list[str] = []

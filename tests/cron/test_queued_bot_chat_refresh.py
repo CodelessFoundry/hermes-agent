@@ -8,7 +8,7 @@ exited -- nothing re-checked the receipt afterward, so the stale snapshot stuck 
 """
 import uuid
 
-from tools import bot_live_delivery as mailbox
+from bots import live_delivery as mailbox
 
 
 def _seed_receipt(home, delivery_id, *, status):
