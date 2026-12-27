@@ -13,6 +13,12 @@ templates:
 
 pre-commit:
   jobs:
+    - name: block detached-head commit (deploy checkout)
+      # No glob: must run on every commit, not just ones touching matched files. Pure
+      # git/sh, no {just} environment needed. Self-scopes to the deploy clone's main
+      # worktree only -- see the script's own header comment. t_c2e1d97a.
+      run: "sh scripts/guard-detached-head.sh"
+
     - name: lint python
       glob: "*.py" # glob filter
       run: "{just} ruff {staged_files}"
