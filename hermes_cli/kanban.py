@@ -175,6 +175,21 @@ def kanban_command(args: argparse.Namespace) -> int:
             return _err(f"kanban: board {normed!r} does not exist. "
                         f"Create it with `hermes kanban boards create {normed}`.")
         board_scope = kb.scoped_current_board(normed)
+    elif action in _BOARD_AUTO_RESOLVE_ACTIONS:
+        # No --board given: a task-id verb whose id isn't on the current board used to fail
+        # with a flat "cannot <verb> <id>" (#20074-adjacent — ~/.hermes/kanban/current pointing
+        # at the wrong board silently ate every approval for any OTHER board). Search once
+        # before dispatch; never guess when the id exists on more than one board.
+        current = kb.get_current_board()
+        tid = _primary_task_id(args)
+        if tid:
+            resolved, resolve_err = _resolve_board_for_task(tid, current)
+            if resolve_err:
+                return _err(resolve_err, 2)
+            if resolved:
+                print(f"kanban: {tid} is not on the current board ({current!r}) — "
+                      f"found on {resolved!r}; acting there.")
+                board_scope = kb.scoped_current_board(resolved)
 
     with board_scope:
         # `repair` dispatches BEFORE auto-init: on a corrupt DB init_db() itself raises
@@ -218,6 +233,86 @@ _DELEGATED_CHILD_DENIED_BOARD_ACTIONS: frozenset[str] = frozenset({
     "create", "new", "rm", "remove", "delete", "switch", "use", "rename",
     "set-default-workdir", "import",
 })
+
+# Task-id verbs eligible for cross-board auto-resolution (see
+# ``_resolve_board_for_task`` below). Scoped to the human/approval-facing
+# verbs named in the bug report plus their direct lifecycle siblings —
+# deliberately NOT worker/automation-internal verbs (``claim``, ``heartbeat``,
+# ``attach*``, ``link``/``unlink``, ``promote``, ``tail``) where acting on the
+# wrong board silently has different, harder-to-reason-about implications.
+_BOARD_AUTO_RESOLVE_ACTIONS: frozenset[str] = frozenset({
+    "show", "comment", "block", "schedule", "unblock", "complete", "archive",
+    "edit", "request-review", "request-changes", "reopen-review", "assign",
+})
+
+
+def _primary_task_id(args: argparse.Namespace) -> Optional[str]:
+    """The one task id a board-auto-resolve decision should hinge on.
+
+    Bulk verbs (``block``/``schedule`` via ``--ids``, ``unblock``/``complete``/
+    ``archive`` via ``task_ids``) still resolve on just the FIRST id — see
+    ``_resolve_board_for_task``'s docstring for why that is the deliberate,
+    documented scope rather than an oversight.
+    """
+    tid = getattr(args, "task_id", None)
+    if tid:
+        return tid
+    tids = getattr(args, "task_ids", None)
+    if tids:
+        return tids[0]
+    return None
+
+
+def _resolve_board_for_task(tid: str, current: str) -> tuple[Optional[str], Optional[str]]:
+    """Find which board ``tid`` actually lives on when it is not on ``current``.
+
+    Returns ``(resolved_slug, error_message)``:
+
+    * ``(None, None)`` — found on ``current`` (the common case; keep going,
+      no behavior change) OR found on no board at all (fall through to the
+      handler's own existing "no such task" / "cannot <verb>" error, so a
+      genuinely bogus id still fails exactly as it always has).
+    * ``(slug, None)`` — found on exactly one OTHER board; the caller should
+      switch there and say so.
+    * ``(None, error_message)`` — found on more than one board; refuse rather
+      than guess (this is the "never act on the wrong board" guarantee).
+
+    Only called when the caller passed no explicit ``--board`` — this never
+    overrides an explicit board, it only fills in the gap left by an absent
+    one. Bulk ids beyond the first ride on whatever board the first one
+    resolves to, same as every other board-scoped verb already works (one
+    connection per CLI invocation) — see ``_primary_task_id``.
+    """
+    try:
+        with kbc.connect_closing(board=current) as conn:
+            if kb.get_task(conn, tid) is not None:
+                return None, None
+    except Exception:
+        return None, None  # fail open: let the handler's own path report it
+
+    try:
+        boards = kb.list_boards(include_archived=True)
+    except Exception:
+        return None, None
+
+    hits: list[str] = []
+    for b in boards:
+        slug = b.get("slug")
+        if not slug or slug == current:
+            continue
+        try:
+            with kbc.connect_closing(board=slug) as conn:
+                if kb.get_task(conn, tid) is not None:
+                    hits.append(slug)
+        except Exception:
+            continue  # an unreadable sibling board must not block resolution
+
+    if not hits:
+        return None, None
+    if len(hits) > 1:
+        return None, (f"kanban: {tid} exists on more than one board "
+                      f"({', '.join(sorted(hits))}) — pass --board <slug> to disambiguate")
+    return hits[0], None
 
 
 def _is_delegated_child_cli_mutation(args: argparse.Namespace) -> bool:
