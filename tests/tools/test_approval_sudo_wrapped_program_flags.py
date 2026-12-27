@@ -33,7 +33,7 @@ coverage.
 
 import pytest
 
-from tools.approval import detect_dangerous_command
+from approval.gate import detect_dangerous_command
 
 _SUDO_KEY = "sudo with privilege flag (stdin/askpass/shell/list)"
 _SUDO_COMBINED_KEY = "sudo with combined-flag privilege escalation"
