@@ -509,6 +509,42 @@ def test_update_git_run_hides_console_window(monkeypatch, tmp_path):
         assert kwargs.get("creationflags") == _CREATE_NO_WINDOW, cmd
 
 
+def test_update_git_run_carries_live_checkout_override_env(monkeypatch, tmp_path):
+    """t_27e05708 round 7: the live checkout's `.git/hooks/reference-transaction`
+    backstop fails closed on a sensitive HEAD/refs/heads/* move with no recognised
+    exemption. `hermes update`'s own internal recovery paths
+    (`_reconcile_diverged_checkout`'s reset-to-remote, `_roll_back_broken_update`'s
+    syntax-rollback `update-ref`/`reset --hard`) are real, sanctioned ref-writes in
+    the live checkout that never go through a tagged release or the terminal-tool
+    marker -- this is `_git_run`'s side of the fix: every spawn it makes (both the
+    local-mutator path AND the network path, which already supplies its OWN `env`
+    for GIT_SSL_CAINFO/GIT_TERMINAL_PROMPT and must not have it dropped) carries
+    `HERMES_LIVE_CHECKOUT_OVERRIDE` so the hook's env-var exemption recognises it."""
+    from hermes_cli import update_cmd
+
+    captured = []
+
+    def fake_run(cmd, **kwargs):
+        captured.append((list(cmd), kwargs))
+        return _Completed(stdout="ok\n", returncode=0)
+
+    monkeypatch.setattr(update_cmd, "_m", lambda: SimpleNamespace(PROJECT_ROOT=tmp_path))
+    monkeypatch.setattr(update_cmd.subprocess, "run", fake_run)
+
+    update_cmd._git_run(["git"], ["reset", "--hard", "origin/main"], tmp_path)
+    update_cmd._git_run(["git"], ["fetch", "origin", "main"], tmp_path, network=True)
+    assert len(captured) == 2, captured
+    for cmd, kwargs in captured:
+        env = kwargs.get("env")
+        assert isinstance(env, dict), (cmd, kwargs)
+        assert env.get("HERMES_LIVE_CHECKOUT_OVERRIDE"), (cmd, "override env var missing")
+    # The network call's OWN env (GIT_SSL_CAINFO etc., from `_no_prompt_git_kwargs()`)
+    # must survive alongside the override -- this is the exact "setdefault silently
+    # skips it" gap the merge (not setdefault) fix in `_git_run` closes.
+    network_env = captured[1][1]["env"]
+    assert "GIT_TERMINAL_PROMPT" in network_env, network_env
+
+
 def test_no_prompt_git_kwargs_hide_console_window(monkeypatch):
     """Network git kwargs (fetch/pull behind them) carry the hide flags too,
     so the upstream-sync fetch/pull spawns never flash."""

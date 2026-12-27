@@ -269,12 +269,38 @@ def _git_run(git_cmd, args, cwd=None, *, check=False, network=False):
     terminal prompt so an HTTP 401 fails fast instead of hanging, and bounds the wait.
 
     Every spawn carries ``windows_hide_flags()``: the updater's git children run under the
-    console-less desktop backend, and a bare spawn flashes a console window each (#117781)."""
+    console-less desktop backend, and a bare spawn flashes a console window each (#117781).
+
+    Every spawn ALSO carries ``HERMES_LIVE_CHECKOUT_OVERRIDE`` (t_27e05708, round 7):
+    ``.git/hooks/reference-transaction`` in the live checkout fails closed on any
+    HEAD/refs/heads/* move with no recognised exemption, and this module's own internal
+    recovery paths (`_reconcile_diverged_checkout`'s reset-to-remote, `_roll_back_broken_update`'s
+    syntax-rollback `update-ref`/`reset --hard`) are real, sanctioned ref-writes that do not go
+    through a tagged release or the terminal-tool marker either -- round 6's review reproduced the
+    stable-channel detach false positive; a direct read of this module during round 7 found these
+    TWO further ones the review's own requested false-positive scan was built to catch. ``hermes
+    update`` IS one of this hook's own documented sanctioned movers (same class as
+    deploy-carry-reapply.py); self-identifying here, at the one shared git-spawn choke point every
+    call in this file already goes through, is cheaper and far less fragile than trying to detect
+    "this came from hermes update" from the hook's side by process-ancestry inspection (round 5's
+    worktree-add trick does not generalise here: an agent's terminal-tool subprocess and hermes's
+    own gateway process share the same ancestry tree, so ancestry alone cannot tell the two apart --
+    see the t_27e05708 writeup for why that path was rejected). No-op everywhere else: the env var
+    only ever matters to a SENSITIVE transaction in the live checkout's primary worktree; every
+    read-only and non-live-checkout git call ignores it."""
     from hermes_cli._subprocess_compat import windows_hide_flags
     # ``_no_prompt_git_kwargs()`` already carries the hide flags for network
     # calls, so layer them instead of passing the keyword twice.
     spawn_kwargs = {"timeout": NETWORK_GIT_TIMEOUT_SECONDS, **_no_prompt_git_kwargs()} if network else {}
     spawn_kwargs.setdefault("creationflags", windows_hide_flags())
+    # MERGE, not setdefault: the network path's `_no_prompt_git_kwargs()` already supplies its
+    # own `env` (GIT_SSL_CAINFO, GIT_TERMINAL_PROMPT=0, ...) -- a bare setdefault would silently
+    # skip adding this var whenever that key is already present, exactly the kind of "only works
+    # for the local-mutator half of the calls" gap this round's own review keeps finding.
+    existing_env = spawn_kwargs.get("env")
+    env_base: dict = dict(existing_env) if isinstance(existing_env, dict) else dict(os.environ)
+    env_base["HERMES_LIVE_CHECKOUT_OVERRIDE"] = "hermes update (_git_run)"
+    spawn_kwargs["env"] = env_base
     from hermes_cli.update_custody import run_git
 
     # The one custody policy (R2): local mutators keep the update's checkout lock fd, network
