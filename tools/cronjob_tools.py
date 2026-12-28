@@ -1088,6 +1088,10 @@ def _action_update(job: dict[str, Any], a: dict[str, Any]) -> str:
         error = step(job, a, updates)
         if error:
             return tool_error(error, success=False)
+    if a["paused_reason"] is not None:
+        # Backfill/correct the audit trail on an already-paused job without touching
+        # enabled/state/paused_at — those are pause/resume's job, not update's.
+        updates["paused_reason"] = a["paused_reason"]
     if not updates:
         if a["schedule"] is not None:
             # Equivalent wording is a successful no-op: the saved next run is untouched (folds #159023).
@@ -1273,7 +1277,7 @@ Jobs run in a fresh session with no current-chat context, so prompts must be sel
         "type": "object",
         "properties": {
             "paused": {"type": "boolean", "description": "Create only: persist disabled atomically. Resume to schedule; explicit run remains available. Default false."},
-            "paused_reason": {"type": "string", "description": "Create only: auditable reason; requires paused=true."},
+            "paused_reason": {"type": "string", "description": "Create: auditable reason; requires paused=true. Update: backfill or correct the reason on a job that is ALREADY paused (does not itself pause/resume — use action='pause'/'resume' for that)."},
             "action": {
                 "type": "string",
                 "description": "One of: create, list, update, pause, resume, remove, run, cancel. When action=create, the 'schedule' and 'prompt' fields are REQUIRED."

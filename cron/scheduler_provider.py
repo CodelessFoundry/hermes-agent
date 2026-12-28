@@ -656,14 +656,28 @@ class InProcessCronScheduler(CronScheduler):
         """Tick every profile's store, each scoped via ``_profile_cron_scope``. ``profile_gate(name,
         home)``, when given, is consulted every cycle; a rejected profile is neither ticked nor
         heartbeated."""
+        # Diagnostic-only, first statement on purpose (kanban t_93d6720f, 2026-11-17): the gateway
+        # ran 74h with zero cron fires and gateway.log never once printed THIS function's own
+        # "Multiplex cron scheduler started" line below -- so a hang anywhere between thread entry
+        # and that line (an import, the live profile-homes enumerator, register_ticked_homes) was
+        # completely invisible; nothing distinguished "thread never entered this function" from
+        # "hung three statements in". No external dependency (not even `logger` doing anything
+        # fancier than it already does elsewhere in this file) so this line itself cannot be the
+        # next thing to hang.
+        logger.info("Cron ticker thread entering _start_multiplex (tid=%s)", threading.get_ident())
         from cron.scheduler import tick as cron_tick
         from cron.scheduler import CronTickYielded, _is_fd_exhaustion
         from cron.jobs import clear_ticker_error, record_ticker_error, record_ticker_heartbeat
         from cron.scheduler_ownership import register_ticked_homes
         from cron.dispatch_hold import note_dispatching, note_held_profiles
         from cron.scheduler_preflight import primary_routes_pass
+        logger.info("Cron ticker thread survived imports (tid=%s)", threading.get_ident())
 
         initial_homes = _existing_profile_homes(profile_homes)
+        logger.info(
+            "Cron ticker thread enumerated %d profile home(s) (tid=%s)",
+            len(initial_homes), threading.get_ident(),
+        )
         register_ticked_homes([_profile_entry(entry)[1] for entry in initial_homes])
         logger.info(
             "Multiplex cron scheduler started for %d profile(s): %s%s",

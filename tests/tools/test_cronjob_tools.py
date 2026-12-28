@@ -299,6 +299,22 @@ class TestUnifiedCronjobTool:
         assert resumed["success"] is True
         assert resumed["job"]["state"] == "scheduled"
 
+    def test_pause_records_reason_and_update_backfills_it(self):
+        """`pause(reason=...)` stores the audit note; `update(paused_reason=...)` on an already-paused
+        job corrects/backfills it without touching enabled/state (that's pause/resume's job)."""
+        created = json.loads(cronjob(action="create", prompt="Check", schedule="every 1h"))
+        job_id = created["job_id"]
+
+        paused = json.loads(cronjob(action="pause", job_id=job_id, reason="waiting on vendor fix"))
+        assert paused["success"] is True
+        assert paused["job"]["state"] == "paused"
+        assert paused["job"]["paused_reason"] == "waiting on vendor fix"
+
+        updated = json.loads(cronjob(action="update", job_id=job_id, paused_reason="corrected reason"))
+        assert updated["success"] is True
+        assert updated["job"]["state"] == "paused"
+        assert updated["job"]["paused_reason"] == "corrected reason"
+
 
     @staticmethod
     def _patch_named_legit(monkeypatch):

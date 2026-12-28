@@ -204,10 +204,17 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
             "Pass empty string to restore the computed window.")
     cron_edit.add_argument("--jitter-seconds", dest="jitter_seconds",
         help="Fixed late start of 0..N seconds (max 3600) for each cron slot. 0 clears.")
+    cron_edit.add_argument("--paused-reason", dest="paused_reason",
+        help="Backfill or correct the auditable pause reason on a job that is "
+            "ALREADY paused. Does not pause/resume itself — use `cron pause`/`cron resume` "
+            "for that. Pass empty string to clear.")
 
     # lifecycle actions
     cron_pause = cron_subparsers.add_parser("pause", help="Pause a scheduled job")
     cron_pause.add_argument("job_id", help="Job ID to pause")
+    cron_pause.add_argument(
+        "--reason", help="Auditable reason recorded on the job (visible in `cron list`/"
+            "`cron show`; a documented pause reads as accepted, not unexplained breakage).")
 
     cron_resume = cron_subparsers.add_parser("resume", help="Resume a paused job")
     cron_resume.add_argument("job_id", help="Job ID to resume")
