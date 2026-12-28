@@ -335,9 +335,19 @@ def _systemd_exit_reason() -> Optional[dict[str, Any]]:
              "--property=Result", "--property=ExecMainCode", "--property=ExecMainStatus"],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=2.0, check=False,
         )
-    except (subprocess.TimeoutExpired, OSError):
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        # Confirmed live (t_09ba0e2a, 28 Dec 2026): this path can swallow the exact case the
+        # function exists to catch (a same-boot SEGV whose "code=dumped, status=11/SEGV" was
+        # sitting one journal line above the resulting generic-enumeration WARNING, with no
+        # record anywhere of why the query didn't come back). Log at DEBUG so the NEXT
+        # occurrence gives a real answer instead of another manual journalctl dig.
+        logger.debug("systemctl --user show %s failed/timed out: %r", unit_name, exc)
         return None
     if proc.returncode != 0:
+        logger.debug(
+            "systemctl --user show %s exited %s: stderr=%r",
+            unit_name, proc.returncode, getattr(proc, "stderr", None),
+        )
         return None
     fields = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
     sd_result, code = fields.get("Result"), fields.get("ExecMainCode")
@@ -355,7 +365,15 @@ def _systemd_exit_reason() -> Optional[dict[str, Any]]:
     elif sd_result and sd_result != "success":
         classification = f"systemd result={sd_result} exec_main_code={code} exec_main_status={status}"
     if classification is None:
-        return None  # nothing systemd remembers beats the generic enumeration
+        # nothing systemd remembers beats the generic enumeration -- but log what it DID say,
+        # so a future "why didn't the fix fire" investigation has the raw fields instead of
+        # nothing (see t_09ba0e2a: this returned None for a confirmed code=dumped/status=11
+        # case with zero trace of why).
+        logger.debug(
+            "systemd has no usable exit classification for %s: Result=%r ExecMainCode=%r "
+            "ExecMainStatus=%r (raw stdout=%r)", unit_name, sd_result, code, status, proc.stdout,
+        )
+        return None
     return {"unit": unit_name, "systemd_result": sd_result, "exec_main_code": code,
             "exec_main_status": status, "classification": classification}
 
