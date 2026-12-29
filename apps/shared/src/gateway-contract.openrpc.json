@@ -188,7 +188,7 @@
     },
     {
       "name": "bot_relay.deliver",
-      "summary": "Deliver a relayed DM into a Bot Chat on this gateway and return the one-turn reply (blocking).",
+      "summary": "Deliver a relayed DM into a Bot Chat on this gateway. May answer synchronously with 'reply', or 'status': 'queued'/'claimed' with no reply yet if the owner's turn is busy -- the sender re-sends the same id to poll until a terminal status (see 'target_state').",
       "params": [
         {
           "name": "params",
@@ -7819,14 +7819,126 @@
       },
       "BotRelayDeliverResult": {
         "additionalProperties": false,
+        "description": "``gateway/session_bot.py::deliver`` (``_result`` + ``_refused_answer``, plus the live\n``target_state`` ``deliver`` adds). Only ``status``/``delivery_id``/``profile_home``/\n``session_id``/``message`` are on every answer: a fresh delivery that has not resolved\nsynchronously (the owner's turn is busy) comes back ``status='queued'`` or ``'claimed'``\nwith no ``reply`` yet and the sender re-sends the same id to poll; ``admission_id`` is\nabsent only on a terminal pre-admission refusal (``_refused_answer``), which also sets\n``refused``. ``target_state`` is the owner's live Bot Chat state at answer time, so a\npolling sender can tell \"queued but busy\" from \"queued and blocked on its own user\".",
         "properties": {
-          "reply": {
-            "title": "Reply",
+          "status": {
+            "title": "Status",
             "type": "string"
+          },
+          "delivery_id": {
+            "title": "Delivery Id",
+            "type": "string"
+          },
+          "profile_home": {
+            "title": "Profile Home",
+            "type": "string"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "admission_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Admission Id"
+          },
+          "reply": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reply"
+          },
+          "retry_admission_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Retry Admission Id"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Error"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reason"
+          },
+          "refused": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Refused"
+          },
+          "target_state": {
+            "anyOf": [
+              {
+                "enum": [
+                  "paused",
+                  "idle",
+                  "working",
+                  "waiting_approval",
+                  "waiting_clarify"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Target State"
           }
         },
         "required": [
-          "reply"
+          "status",
+          "delivery_id",
+          "profile_home",
+          "session_id",
+          "message"
         ],
         "title": "BotRelayDeliverResult",
         "type": "object"

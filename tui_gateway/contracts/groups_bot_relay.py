@@ -9,6 +9,10 @@ Handlers: ``tui_gateway/methods_groups.py``, ``tui_gateway/methods_bot_relay.py`
 
 from __future__ import annotations
 
+from typing import Literal
+
+from pydantic import model_validator
+
 from .base import JsonValue, Params, Result, WireEnum
 from .common import OkResult, OpenModel, ProfileParams
 from .registry import method
@@ -564,11 +568,41 @@ class BotRelayDeliverParams(Params):
 
 
 class BotRelayDeliverResult(Result):
-    reply: str
+    """``gateway/session_bot.py::deliver`` (``_result`` + ``_refused_answer``, plus the live
+    ``target_state`` ``deliver`` adds). Only ``status``/``delivery_id``/``profile_home``/
+    ``session_id``/``message`` are on every answer: a fresh delivery that has not resolved
+    synchronously (the owner's turn is busy) comes back ``status='queued'`` or ``'claimed'``
+    with no ``reply`` yet and the sender re-sends the same id to poll; ``admission_id`` is
+    absent only on a terminal pre-admission refusal (``_refused_answer``), which also sets
+    ``refused``. ``target_state`` is the owner's live Bot Chat state at answer time, so a
+    polling sender can tell "queued but busy" from "queued and blocked on its own user"."""
+
+    status: str
+    delivery_id: str
+    profile_home: str
+    session_id: str
+    message: str
+    admission_id: str | None = None
+    reply: str | None = None
+    retry_admission_id: str | None = None
+    error: str | None = None
+    reason: str | None = None
+    refused: bool | None = None
+    target_state: Literal['paused', 'idle', 'working', 'waiting_approval', 'waiting_clarify'] | None = None
+
+    @model_validator(mode="after")
+    def _names_its_admission_or_is_a_refused_failure(self) -> "BotRelayDeliverResult":
+        if bool(self.admission_id) == bool(self.refused):
+            raise ValueError("a delivery receipt names its admission or is a refused failure, never both/neither")
+        if self.refused and self.status != "failed":
+            raise ValueError("a delivery receipt names its admission or is a refused failure, never both/neither")
+        return self
 
 
 method("bot_relay.deliver", params=BotRelayDeliverParams, result=BotRelayDeliverResult,
-       doc="Deliver a relayed DM into a Bot Chat on this gateway and return the one-turn reply (blocking).")
+       doc="Deliver a relayed DM into a Bot Chat on this gateway. May answer synchronously with "
+           "'reply', or 'status': 'queued'/'claimed' with no reply yet if the owner's turn is busy "
+           "-- the sender re-sends the same id to poll until a terminal status (see 'target_state').")
 
 
 class BotRelayReplyParams(ProfileParams):

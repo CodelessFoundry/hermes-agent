@@ -1981,8 +1981,20 @@ export interface BotRelayDeliverParams {
   from_handle?: string | null
   from_connection?: string | null
 }
+/** ``gateway/session_bot.py::deliver`` (``_result`` + ``_refused_answer``, plus the live ``target_state`` ``deliver`` adds). Only ``status``/``delivery_id``/``profile_home``/ ``session_id``/``message`` are on every answer: a fresh delivery that has not resolved synchronously (the owner's turn is busy) comes back ``status='queued'`` or ``'claimed'`` with no ``reply`` yet and the sender re-sends the same id to poll; ``admission_id`` is absent only on a terminal pre-admission refusal (``_refused_answer``), which also sets ``refused``. ``target_state`` is the owner's live Bot Chat state at answer time, so a polling sender can tell "queued but busy" from "queued and blocked on its own user". */
 export interface BotRelayDeliverResult {
-  reply: string
+  status: string
+  delivery_id: string
+  profile_home: string
+  session_id: string
+  message: string
+  admission_id?: string | null
+  reply?: string | null
+  retry_admission_id?: string | null
+  error?: string | null
+  reason?: string | null
+  refused?: boolean | null
+  target_state?: 'paused' | 'idle' | 'working' | 'waiting_approval' | 'waiting_clarify' | null
 }
 export interface BotRelayReplyParams {
   profile?: string | null
@@ -6842,7 +6854,7 @@ export interface RpcMethods {
   'billing.state': { params: ProfileParams; result: BillingStateResult }
   /** Run the billing:manage device flow; the URL/code arrive via billing.step_up.verification. */
   'billing.step_up': { params: BillingStepUpParams; result: BillingStepUpResult }
-  /** Deliver a relayed DM into a Bot Chat on this gateway and return the one-turn reply (blocking). */
+  /** Deliver a relayed DM into a Bot Chat on this gateway. May answer synchronously with 'reply', or 'status': 'queued'/'claimed' with no reply yet if the owner's turn is busy -- the sender re-sends the same id to poll until a terminal status (see 'target_state'). */
   'bot_relay.deliver': { params: BotRelayDeliverParams; result: BotRelayDeliverResult }
   /** Atomically claim every pending cross-connection envelope queued on this gateway. */
   'bot_relay.outbox.drain': { params: BotRelayOutboxDrainParams; result: BotRelayOutboxDrainResult }
