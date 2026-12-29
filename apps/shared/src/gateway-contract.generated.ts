@@ -1728,7 +1728,16 @@ export interface GroupsStateParams {
 }
 export interface GroupsStateResult {
   room: Room
+  change_events?: boolean | null
+  context?: RoomContext | null
   driver_status?: RoomDriverStatus | null
+}
+/** ``gateway/hosted_room_context.py::room_context`` — a room's purpose/notes/routing settings, the empty record (all fields "") for a room with no ``room.context_set`` event yet. */
+export interface RoomContext {
+  purpose: string
+  notes: string
+  routing: string
+  lead_member_id: string
 }
 /** ``HostedRoomService.status(room_id)``; ``pending_actions`` rows are ``{kind: retry, task_id}`` or the driver's approval action (``kind: approval`` + run/session/approval context). */
 export interface RoomDriverStatus {
@@ -1737,7 +1746,22 @@ export interface RoomDriverStatus {
   blocked: boolean
   counts: Record<string, number>
   pending_actions: Record<string, unknown>[]
+  member_activity: RoomMemberActivity[]
+  last_error?: string | null
+  max_rounds: number
+  max_continues: number
+  routing_modes: string[]
   peer_routes: PeerRouteStatus[]
+}
+/** One live task row from ``driver_status.member_activity``; ``tool``/``progress_at`` only come from the process actually running the turn, so both are absent until it reports in. */
+export interface RoomMemberActivity {
+  member_id: string
+  status: string
+  thread_id: string
+  round_index?: number | null
+  started_at?: number | null
+  tool?: string | null
+  progress_at?: number | null
 }
 export interface PeerRouteStatus {
   room_id: string

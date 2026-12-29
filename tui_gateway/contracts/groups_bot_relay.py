@@ -215,6 +215,19 @@ class PeerRouteStatus(Result):
     status: str
 
 
+class RoomMemberActivity(Result):
+    """One live task row from ``driver_status.member_activity``; ``tool``/``progress_at`` only
+    come from the process actually running the turn, so both are absent until it reports in."""
+
+    member_id: str
+    status: str
+    thread_id: str
+    round_index: int | None = None
+    started_at: float | None = None
+    tool: str | None = None
+    progress_at: float | None = None
+
+
 class RoomDriverStatus(Result):
     """``HostedRoomService.status(room_id)``; ``pending_actions`` rows are ``{kind: retry, task_id}``
     or the driver's approval action (``kind: approval`` + run/session/approval context)."""
@@ -224,11 +237,31 @@ class RoomDriverStatus(Result):
     blocked: bool
     counts: dict[str, int]
     pending_actions: list[dict[str, JsonValue]]
+    member_activity: list[RoomMemberActivity]
+    last_error: str | None = None
+    max_rounds: int
+    max_continues: int
+    routing_modes: list[str]
     peer_routes: list[PeerRouteStatus]
+
+
+class RoomContext(Result):
+    """``gateway/hosted_room_context.py::room_context`` — a room's purpose/notes/routing settings,
+    the empty record (all fields "") for a room with no ``room.context_set`` event yet."""
+
+    purpose: str
+    notes: str
+    routing: str
+    lead_member_id: str
 
 
 class GroupsStateResult(Result):
     room: Room
+    # Always True from the owning gateway; a forwarding standalone backend strips it (its own
+    # change watcher cannot see the owner's live status, so that view always full-rate polls).
+    change_events: bool | None = None
+    # Absent only for a disbanded room (context/driver_status are both skipped for it).
+    context: RoomContext | None = None
     driver_status: RoomDriverStatus | None = None
 
 
