@@ -1,10 +1,10 @@
-"""Hosted Group Chat rooms (``groups.*``), cross-connection bot relay (``bot_relay.*``) and the
-dashboard browser controller (``browser.controller.*``).
+"""Hosted Group Chat rooms (``groups.*``) and cross-connection bot relay (``bot_relay.*`` /
+``bot_delivery.*``).
 
-Handlers: ``tui_gateway/methods_groups.py``, ``tui_gateway/methods_bot_relay.py``,
-``tui_gateway/methods_browser_control.py``. Room / event / page shapes are produced by
-``gateway/hosted_rooms.py`` (``_room_from_row`` / ``_event_from_row`` / ``read_events``) and
-``gateway/hosted_room_replicas.py``; the RoomLink catalog by ``gateway/hosted_room_peer.py``.
+Handlers: ``tui_gateway/methods_groups.py``, ``tui_gateway/methods_bot_relay.py``. Room / event /
+page shapes are produced by ``gateway/hosted_rooms.py`` (``_room_from_row`` / ``_event_from_row`` /
+``read_events``) and ``gateway/hosted_room_replicas.py``; the RoomLink catalog by
+``gateway/hosted_room_peer.py``.
 """
 
 from __future__ import annotations
@@ -441,6 +441,71 @@ method("groups.demote", params=GroupsDemoteParams, result=GroupsDemoteResult,
        doc="Fence this gateway's stale room authority against a proven newer epoch.")
 
 
+# ── groups.members.update / groups.context / groups.continue ───────────────────────────────────
+
+
+class GroupsMembersUpdateParams(RoomParams):
+    event_id: str
+    expected_revision: int
+    members: list[RoomMemberInput]
+
+
+class GroupsMembersUpdateResult(Result):
+    """``HostedRoomService.replace_members`` -> ``persistence...hosted_rooms.replace_members``:
+    a plain updated room, the same shape ``groups.create`` returns."""
+
+    room: Room
+
+
+method("groups.members.update", params=GroupsMembersUpdateParams, result=GroupsMembersUpdateResult,
+       doc="Edit an idle hosted room's roster without replacing it.")
+
+
+class RoomContext(Result):
+    """``gateway/hosted_room_context.py::room_context`` / ``set_room_context`` — a room's
+    purpose/notes/routing settings, the empty record (all fields \"\") for a room with no
+    ``room.context_set`` event yet."""
+
+    purpose: str
+    notes: str
+    routing: str
+    lead_member_id: str
+
+
+class GroupsContextParams(RoomParams):
+    event_id: str
+    purpose: str
+    notes: str
+    routing: str | None = None
+    lead_member_id: str | None = None
+
+
+class GroupsContextResult(Result):
+    """``gateway/hosted_room_context.py::set_room_context`` -> the sqlite
+    ``save_room_settings`` write: the resolved settings record plus the ``room.context_set``
+    event appended for it."""
+
+    context: RoomContext
+    event: RoomEvent
+
+
+method("groups.context", params=GroupsContextParams, result=GroupsContextResult,
+       doc="Set one hosted room's purpose, shared notes and routing (``everyone`` or ``lead``).")
+
+
+class GroupsContinueParams(RoomParams):
+    discussion_event_id: str
+
+
+class GroupsContinueResult(Result):
+    continued: bool = True
+    event: RoomEvent
+
+
+method("groups.continue", params=GroupsContinueParams, result=GroupsContinueResult,
+       doc="Grant a discussion paused at its cap one more budget of rounds and messages.")
+
+
 # ── peer routes (RoomLink) ────────────────────────────────────────────────────────────────────
 
 
@@ -582,69 +647,32 @@ method("bot_relay.reply", params=BotRelayReplyParams, result=OkResult,
        doc="Write a relayed reply and/or typed error for an envelope so the sender-side waiter resolves.")
 
 
-# ── browser controller ────────────────────────────────────────────────────────────────────────
+class BotDeliveryListParams(ProfileParams):
+    pass
 
 
-class BrowserControllerParams(Params):
-    """Every controller call names the session the controller is attached to."""
+class BotDeliveryRow(Result):
+    """``bots/delivery_status.py::list_sender_deliveries`` one row. ``waiting_on`` only rides when
+    ``state == 'waiting_on_you'``; ``reason``/``error`` only when ``state == 'failed'``."""
 
-    session_id: str
-
-
-class BrowserControllerRegisterParams(BrowserControllerParams):
-    controller_id: str
-    browser_profile_id: str
-    capabilities: list[str] | None = None
-    protocol_version: JsonValue | None = None  # checked exactly by the handler (an int today)
-    # Ignored: the principal is derived from the server-minted identity, never client-supplied.
-    principal_id: str | None = None
-
-
-class ControllerScope(Result):
-    principal_id: str
-    profile_id: str
-    session_id: str
-    controller_id: str
-    browser_profile_id: str
-    transport_family: str
-    capabilities: list[str]
+    delivery_id: str
+    target: str
+    target_handle: str
+    state: str
+    since: float
+    preview: str
+    waiting_on: str | None = None
+    reason: str | None = None
+    error: str | None = None
 
 
-class BrowserControllerRegisterResult(Result):
-    scope: ControllerScope
+class BotDeliveryListResult(Result):
+    sender: str
+    deliveries: list[BotDeliveryRow]
 
 
-method("browser.controller.register", params=BrowserControllerRegisterParams,
-       result=BrowserControllerRegisterResult,
-       doc="Attach this connection as the browser controller for one session; fails closed (4403).")
-
-
-class BrowserControllerResultParams(BrowserControllerParams):
-    command_id: str
-    ok: JsonValue | None = None  # only the exact ``true`` counts as success
-    result: JsonValue | None = None
-    error: JsonValue | None = None
-
-
-class BrowserControllerResultResult(Result):
-    accepted: bool
-
-
-method("browser.controller.result", params=BrowserControllerResultParams,
-       result=BrowserControllerResultResult,
-       doc="Deliver one command result to the broker; accepted is false for unknown or settled command ids.")
-
-
-method("browser.controller.heartbeat", params=BrowserControllerParams, result=OkResult,
-       doc="Acknowledge a heartbeat only for this transport's own attached controller.")
-
-
-class BrowserControllerDetachResult(Result):
-    detached: bool = True
-
-
-method("browser.controller.detach", params=BrowserControllerParams, result=BrowserControllerDetachResult,
-       doc="Hard-detach only the controller owned by this authenticated transport.")
+method("bot_delivery.list", params=BotDeliveryListParams, result=BotDeliveryListResult,
+       doc="Read-only list of the profile bot's unsettled teammate deliveries, newest first.")
 
 
 __all__ = [

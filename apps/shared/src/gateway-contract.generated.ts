@@ -1896,6 +1896,47 @@ export interface GroupsDemoteResult {
   authority_epoch: number
   idempotent: boolean
 }
+export interface GroupsMembersUpdateParams {
+  profile?: string | null
+  room_id: string
+  event_id: string
+  expected_revision: number
+  members: RoomMemberInput[]
+}
+/** ``HostedRoomService.replace_members`` -> ``persistence...hosted_rooms.replace_members``: a plain updated room, the same shape ``groups.create`` returns. */
+export interface GroupsMembersUpdateResult {
+  room: Room
+}
+export interface GroupsContextParams {
+  profile?: string | null
+  room_id: string
+  event_id: string
+  purpose: string
+  notes: string
+  routing?: string | null
+  lead_member_id?: string | null
+}
+/** ``gateway/hosted_room_context.py::set_room_context`` -> the sqlite ``save_room_settings`` write: the resolved settings record plus the ``room.context_set`` event appended for it. */
+export interface GroupsContextResult {
+  context: RoomContext
+  event: RoomEvent
+}
+/** ``gateway/hosted_room_context.py::room_context`` / ``set_room_context`` — a room's purpose/notes/routing settings, the empty record (all fields "") for a room with no ``room.context_set`` event yet. */
+export interface RoomContext {
+  purpose: string
+  notes: string
+  routing: string
+  lead_member_id: string
+}
+export interface GroupsContinueParams {
+  profile?: string | null
+  room_id: string
+  discussion_event_id: string
+}
+export interface GroupsContinueResult {
+  continued?: boolean
+  event: RoomEvent
+}
 export interface GroupsPeerInviteParams {
   profile?: string | null
   room_id?: string | null
@@ -1991,42 +2032,24 @@ export interface BotRelayReplyParams {
   error?: string | null
   reason?: string | null
 }
-export interface BrowserControllerRegisterParams {
-  session_id: string
-  controller_id: string
-  browser_profile_id: string
-  capabilities?: string[] | null
-  protocol_version?: unknown | null
-  principal_id?: string | null
+export interface BotDeliveryListParams {
+  profile?: string | null
 }
-export interface BrowserControllerRegisterResult {
-  scope: ControllerScope
+export interface BotDeliveryListResult {
+  sender: string
+  deliveries: BotDeliveryRow[]
 }
-export interface ControllerScope {
-  principal_id: string
-  profile_id: string
-  session_id: string
-  controller_id: string
-  browser_profile_id: string
-  transport_family: string
-  capabilities: string[]
-}
-export interface BrowserControllerResultParams {
-  session_id: string
-  command_id: string
-  ok?: unknown | null
-  result?: unknown | null
-  error?: unknown | null
-}
-export interface BrowserControllerResultResult {
-  accepted: boolean
-}
-/** Every controller call names the session the controller is attached to. */
-export interface BrowserControllerParams {
-  session_id: string
-}
-export interface BrowserControllerDetachResult {
-  detached?: boolean
+/** ``bots/delivery_status.py::list_sender_deliveries`` one row. ``waiting_on`` only rides when ``state == 'waiting_on_you'``; ``reason``/``error`` only when ``state == 'failed'``. */
+export interface BotDeliveryRow {
+  delivery_id: string
+  target: string
+  target_handle: string
+  state: string
+  since: number
+  preview: string
+  waiting_on?: string | null
+  reason?: string | null
+  error?: string | null
 }
 export interface I18nLanguagesResult {
   languages: LanguageOption[]
@@ -6842,6 +6865,8 @@ export interface RpcMethods {
   'billing.state': { params: ProfileParams; result: BillingStateResult }
   /** Run the billing:manage device flow; the URL/code arrive via billing.step_up.verification. */
   'billing.step_up': { params: BillingStepUpParams; result: BillingStepUpResult }
+  /** Read-only list of the profile bot's unsettled teammate deliveries, newest first. */
+  'bot_delivery.list': { params: BotDeliveryListParams; result: BotDeliveryListResult }
   /** Deliver a relayed DM into a Bot Chat on this gateway and return the one-turn reply (blocking). */
   'bot_relay.deliver': { params: BotRelayDeliverParams; result: BotRelayDeliverResult }
   /** Atomically claim every pending cross-connection envelope queued on this gateway. */
@@ -6850,14 +6875,6 @@ export interface RpcMethods {
   'bot_relay.reply': { params: BotRelayReplyParams; result: OkResult }
   /** Replace this gateway's view of agents on other connections; answers the accepted row count. */
   'bot_relay.roster.sync': { params: BotRelayRosterSyncParams; result: BotRelayRosterSyncResult }
-  /** Hard-detach only the controller owned by this authenticated transport. */
-  'browser.controller.detach': { params: BrowserControllerParams; result: BrowserControllerDetachResult }
-  /** Acknowledge a heartbeat only for this transport's own attached controller. */
-  'browser.controller.heartbeat': { params: BrowserControllerParams; result: OkResult }
-  /** Attach this connection as the browser controller for one session; fails closed (4403). */
-  'browser.controller.register': { params: BrowserControllerRegisterParams; result: BrowserControllerRegisterResult }
-  /** Deliver one command result to the broker; accepted is false for unknown or settled command ids. */
-  'browser.controller.result': { params: BrowserControllerResultParams; result: BrowserControllerResultResult }
   /** Inspect, attach to, or drop the CDP browser the tools use; ``messages`` narrate a connect. */
   'browser.manage': { params: BrowserManageParams; result: BrowserManageResult }
   /** Lock one answer of a batch clarify request (editable until every question is locked). */
@@ -6958,6 +6975,10 @@ export interface RpcMethods {
   'groups.attachment.upload': { params: GroupsAttachmentUploadParams; result: RoomAttachment }
   /** Describe the hosted-room protocol implemented by this gateway. */
   'groups.capabilities': { params: GroupsCapabilitiesParams; result: GroupsCapabilitiesResult }
+  /** Set one hosted room's purpose, shared notes and routing (``everyone`` or ``lead``). */
+  'groups.context': { params: GroupsContextParams; result: GroupsContextResult }
+  /** Grant a discussion paused at its cap one more budget of rounds and messages. */
+  'groups.continue': { params: GroupsContinueParams; result: GroupsContinueResult }
   /** Create a hosted room idempotently; authority is this gateway's stable install identity. */
   'groups.create': { params: GroupsCreateParams; result: GroupsCreateResult }
   /** Fence this gateway's stale room authority against a proven newer epoch. */
@@ -6972,6 +6993,8 @@ export interface RpcMethods {
   'groups.list_all': { params: GroupsListParams; result: GroupsListAllResult }
   /** A monotonic room-log delta after since_seq, bounded by count and page bytes. */
   'groups.log': { params: GroupsLogParams; result: GroupsLogResult }
+  /** Edit an idle hosted room's roster without replacing it. */
+  'groups.members.update': { params: GroupsMembersUpdateParams; result: GroupsMembersUpdateResult }
   /** Mint one target-issued room/profile grant for a prospective room home. */
   'groups.peer.invite': { params: GroupsPeerInviteParams; result: GroupsPeerInviteResult }
   /** Register and probe one scoped peer route on the room home. */
@@ -7377,14 +7400,11 @@ export const RPC_METHODS = [
   'billing.keep_going_on_credits',
   'billing.state',
   'billing.step_up',
+  'bot_delivery.list',
   'bot_relay.deliver',
   'bot_relay.outbox.drain',
   'bot_relay.reply',
   'bot_relay.roster.sync',
-  'browser.controller.detach',
-  'browser.controller.heartbeat',
-  'browser.controller.register',
-  'browser.controller.result',
   'browser.manage',
   'clarify.lock',
   'cli.exec',
@@ -7435,6 +7455,8 @@ export const RPC_METHODS = [
   'groups.attachment.download',
   'groups.attachment.upload',
   'groups.capabilities',
+  'groups.context',
+  'groups.continue',
   'groups.create',
   'groups.demote',
   'groups.disband',
@@ -7442,6 +7464,7 @@ export const RPC_METHODS = [
   'groups.list',
   'groups.list_all',
   'groups.log',
+  'groups.members.update',
   'groups.peer.invite',
   'groups.peer.register',
   'groups.peer.revoke',

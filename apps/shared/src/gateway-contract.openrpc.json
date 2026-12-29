@@ -187,6 +187,24 @@
       }
     },
     {
+      "name": "bot_delivery.list",
+      "summary": "Read-only list of the profile bot's unsettled teammate deliveries, newest first.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/BotDeliveryListParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/BotDeliveryListResult"
+        }
+      }
+    },
+    {
       "name": "bot_relay.deliver",
       "summary": "Deliver a relayed DM into a Bot Chat on this gateway and return the one-turn reply (blocking).",
       "params": [
@@ -255,78 +273,6 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/BotRelayRosterSyncResult"
-        }
-      }
-    },
-    {
-      "name": "browser.controller.detach",
-      "summary": "Hard-detach only the controller owned by this authenticated transport.",
-      "params": [
-        {
-          "name": "params",
-          "schema": {
-            "$ref": "#/components/schemas/BrowserControllerParams"
-          }
-        }
-      ],
-      "result": {
-        "name": "result",
-        "schema": {
-          "$ref": "#/components/schemas/BrowserControllerDetachResult"
-        }
-      }
-    },
-    {
-      "name": "browser.controller.heartbeat",
-      "summary": "Acknowledge a heartbeat only for this transport's own attached controller.",
-      "params": [
-        {
-          "name": "params",
-          "schema": {
-            "$ref": "#/components/schemas/BrowserControllerParams"
-          }
-        }
-      ],
-      "result": {
-        "name": "result",
-        "schema": {
-          "$ref": "#/components/schemas/OkResult"
-        }
-      }
-    },
-    {
-      "name": "browser.controller.register",
-      "summary": "Attach this connection as the browser controller for one session; fails closed (4403).",
-      "params": [
-        {
-          "name": "params",
-          "schema": {
-            "$ref": "#/components/schemas/BrowserControllerRegisterParams"
-          }
-        }
-      ],
-      "result": {
-        "name": "result",
-        "schema": {
-          "$ref": "#/components/schemas/BrowserControllerRegisterResult"
-        }
-      }
-    },
-    {
-      "name": "browser.controller.result",
-      "summary": "Deliver one command result to the broker; accepted is false for unknown or settled command ids.",
-      "params": [
-        {
-          "name": "params",
-          "schema": {
-            "$ref": "#/components/schemas/BrowserControllerResultParams"
-          }
-        }
-      ],
-      "result": {
-        "name": "result",
-        "schema": {
-          "$ref": "#/components/schemas/BrowserControllerResultResult"
         }
       }
     },
@@ -1231,6 +1177,42 @@
       }
     },
     {
+      "name": "groups.context",
+      "summary": "Set one hosted room's purpose, shared notes and routing (``everyone`` or ``lead``).",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/GroupsContextParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/GroupsContextResult"
+        }
+      }
+    },
+    {
+      "name": "groups.continue",
+      "summary": "Grant a discussion paused at its cap one more budget of rounds and messages.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/GroupsContinueParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/GroupsContinueResult"
+        }
+      }
+    },
+    {
       "name": "groups.create",
       "summary": "Create a hosted room idempotently; authority is this gateway's stable install identity.",
       "params": [
@@ -1353,6 +1335,24 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/GroupsLogResult"
+        }
+      }
+    },
+    {
+      "name": "groups.members.update",
+      "summary": "Edit an idle hosted room's roster without replacing it.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/GroupsMembersUpdateParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/GroupsMembersUpdateResult"
         }
       }
     },
@@ -7761,6 +7761,123 @@
         "title": "BillingStepUpVerificationPayload",
         "type": "object"
       },
+      "BotDeliveryListParams": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          }
+        },
+        "title": "BotDeliveryListParams",
+        "type": "object"
+      },
+      "BotDeliveryListResult": {
+        "additionalProperties": false,
+        "properties": {
+          "sender": {
+            "title": "Sender",
+            "type": "string"
+          },
+          "deliveries": {
+            "items": {
+              "$ref": "#/components/schemas/BotDeliveryRow"
+            },
+            "title": "Deliveries",
+            "type": "array"
+          }
+        },
+        "required": [
+          "sender",
+          "deliveries"
+        ],
+        "title": "BotDeliveryListResult",
+        "type": "object"
+      },
+      "BotDeliveryRow": {
+        "additionalProperties": false,
+        "description": "``bots/delivery_status.py::list_sender_deliveries`` one row. ``waiting_on`` only rides when\n``state == 'waiting_on_you'``; ``reason``/``error`` only when ``state == 'failed'``.",
+        "properties": {
+          "delivery_id": {
+            "title": "Delivery Id",
+            "type": "string"
+          },
+          "target": {
+            "title": "Target",
+            "type": "string"
+          },
+          "target_handle": {
+            "title": "Target Handle",
+            "type": "string"
+          },
+          "state": {
+            "title": "State",
+            "type": "string"
+          },
+          "since": {
+            "title": "Since",
+            "type": "number"
+          },
+          "preview": {
+            "title": "Preview",
+            "type": "string"
+          },
+          "waiting_on": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Waiting On"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reason"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Error"
+          }
+        },
+        "required": [
+          "delivery_id",
+          "target",
+          "target_handle",
+          "state",
+          "since",
+          "preview"
+        ],
+        "title": "BotDeliveryRow",
+        "type": "object"
+      },
       "BotRelayDeliverParams": {
         "additionalProperties": false,
         "description": "``profile`` here is the TARGET profile on this gateway (also what the desktop route wrapper adds).",
@@ -7985,170 +8102,6 @@
         ],
         "title": "BrowserAction",
         "type": "string"
-      },
-      "BrowserControllerDetachResult": {
-        "additionalProperties": false,
-        "properties": {
-          "detached": {
-            "default": true,
-            "title": "Detached",
-            "type": "boolean"
-          }
-        },
-        "title": "BrowserControllerDetachResult",
-        "type": "object"
-      },
-      "BrowserControllerParams": {
-        "additionalProperties": false,
-        "description": "Every controller call names the session the controller is attached to.",
-        "properties": {
-          "session_id": {
-            "title": "Session Id",
-            "type": "string"
-          }
-        },
-        "required": [
-          "session_id"
-        ],
-        "title": "BrowserControllerParams",
-        "type": "object"
-      },
-      "BrowserControllerRegisterParams": {
-        "additionalProperties": false,
-        "properties": {
-          "session_id": {
-            "title": "Session Id",
-            "type": "string"
-          },
-          "controller_id": {
-            "title": "Controller Id",
-            "type": "string"
-          },
-          "browser_profile_id": {
-            "title": "Browser Profile Id",
-            "type": "string"
-          },
-          "capabilities": {
-            "anyOf": [
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Capabilities"
-          },
-          "protocol_version": {
-            "anyOf": [
-              {},
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Protocol Version"
-          },
-          "principal_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Principal Id"
-          }
-        },
-        "required": [
-          "session_id",
-          "controller_id",
-          "browser_profile_id"
-        ],
-        "title": "BrowserControllerRegisterParams",
-        "type": "object"
-      },
-      "BrowserControllerRegisterResult": {
-        "additionalProperties": false,
-        "properties": {
-          "scope": {
-            "$ref": "#/components/schemas/ControllerScope"
-          }
-        },
-        "required": [
-          "scope"
-        ],
-        "title": "BrowserControllerRegisterResult",
-        "type": "object"
-      },
-      "BrowserControllerResultParams": {
-        "additionalProperties": false,
-        "properties": {
-          "session_id": {
-            "title": "Session Id",
-            "type": "string"
-          },
-          "command_id": {
-            "title": "Command Id",
-            "type": "string"
-          },
-          "ok": {
-            "anyOf": [
-              {},
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Ok"
-          },
-          "result": {
-            "anyOf": [
-              {},
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Result"
-          },
-          "error": {
-            "anyOf": [
-              {},
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Error"
-          }
-        },
-        "required": [
-          "session_id",
-          "command_id"
-        ],
-        "title": "BrowserControllerResultParams",
-        "type": "object"
-      },
-      "BrowserControllerResultResult": {
-        "additionalProperties": false,
-        "properties": {
-          "accepted": {
-            "title": "Accepted",
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "accepted"
-        ],
-        "title": "BrowserControllerResultResult",
-        "type": "object"
       },
       "BrowserManageParams": {
         "additionalProperties": false,
@@ -16934,53 +16887,6 @@
         "title": "ContextFileSource",
         "type": "object"
       },
-      "ControllerScope": {
-        "additionalProperties": false,
-        "properties": {
-          "principal_id": {
-            "title": "Principal Id",
-            "type": "string"
-          },
-          "profile_id": {
-            "title": "Profile Id",
-            "type": "string"
-          },
-          "session_id": {
-            "title": "Session Id",
-            "type": "string"
-          },
-          "controller_id": {
-            "title": "Controller Id",
-            "type": "string"
-          },
-          "browser_profile_id": {
-            "title": "Browser Profile Id",
-            "type": "string"
-          },
-          "transport_family": {
-            "title": "Transport Family",
-            "type": "string"
-          },
-          "capabilities": {
-            "items": {
-              "type": "string"
-            },
-            "title": "Capabilities",
-            "type": "array"
-          }
-        },
-        "required": [
-          "principal_id",
-          "profile_id",
-          "session_id",
-          "controller_id",
-          "browser_profile_id",
-          "transport_family",
-          "capabilities"
-        ],
-        "title": "ControllerScope",
-        "type": "object"
-      },
       "CorrectionStatus": {
         "enum": [
           "queued",
@@ -21221,6 +21127,138 @@
         "title": "GroupsChangedPayload",
         "type": "object"
       },
+      "GroupsContextParams": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "room_id": {
+            "title": "Room Id",
+            "type": "string"
+          },
+          "event_id": {
+            "title": "Event Id",
+            "type": "string"
+          },
+          "purpose": {
+            "title": "Purpose",
+            "type": "string"
+          },
+          "notes": {
+            "title": "Notes",
+            "type": "string"
+          },
+          "routing": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Routing"
+          },
+          "lead_member_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Lead Member Id"
+          }
+        },
+        "required": [
+          "room_id",
+          "event_id",
+          "purpose",
+          "notes"
+        ],
+        "title": "GroupsContextParams",
+        "type": "object"
+      },
+      "GroupsContextResult": {
+        "additionalProperties": false,
+        "description": "``gateway/hosted_room_context.py::set_room_context`` -> the sqlite\n``save_room_settings`` write: the resolved settings record plus the ``room.context_set``\nevent appended for it.",
+        "properties": {
+          "context": {
+            "$ref": "#/components/schemas/RoomContext"
+          },
+          "event": {
+            "$ref": "#/components/schemas/RoomEvent"
+          }
+        },
+        "required": [
+          "context",
+          "event"
+        ],
+        "title": "GroupsContextResult",
+        "type": "object"
+      },
+      "GroupsContinueParams": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "room_id": {
+            "title": "Room Id",
+            "type": "string"
+          },
+          "discussion_event_id": {
+            "title": "Discussion Event Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "room_id",
+          "discussion_event_id"
+        ],
+        "title": "GroupsContinueParams",
+        "type": "object"
+      },
+      "GroupsContinueResult": {
+        "additionalProperties": false,
+        "properties": {
+          "continued": {
+            "default": true,
+            "title": "Continued",
+            "type": "boolean"
+          },
+          "event": {
+            "$ref": "#/components/schemas/RoomEvent"
+          }
+        },
+        "required": [
+          "event"
+        ],
+        "title": "GroupsContinueResult",
+        "type": "object"
+      },
       "GroupsCreateParams": {
         "additionalProperties": false,
         "properties": {
@@ -21685,6 +21723,64 @@
           "authority"
         ],
         "title": "GroupsLogResult",
+        "type": "object"
+      },
+      "GroupsMembersUpdateParams": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "room_id": {
+            "title": "Room Id",
+            "type": "string"
+          },
+          "event_id": {
+            "title": "Event Id",
+            "type": "string"
+          },
+          "expected_revision": {
+            "title": "Expected Revision",
+            "type": "integer"
+          },
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/RoomMemberInput"
+            },
+            "title": "Members",
+            "type": "array"
+          }
+        },
+        "required": [
+          "room_id",
+          "event_id",
+          "expected_revision",
+          "members"
+        ],
+        "title": "GroupsMembersUpdateParams",
+        "type": "object"
+      },
+      "GroupsMembersUpdateResult": {
+        "additionalProperties": false,
+        "description": "``HostedRoomService.replace_members`` -> ``persistence...hosted_rooms.replace_members``:\na plain updated room, the same shape ``groups.create`` returns.",
+        "properties": {
+          "room": {
+            "$ref": "#/components/schemas/Room"
+          }
+        },
+        "required": [
+          "room"
+        ],
+        "title": "GroupsMembersUpdateResult",
         "type": "object"
       },
       "GroupsPeerInviteParams": {
@@ -38567,6 +38663,36 @@
           "epoch"
         ],
         "title": "RoomAuthority",
+        "type": "object"
+      },
+      "RoomContext": {
+        "additionalProperties": false,
+        "description": "``gateway/hosted_room_context.py::room_context`` / ``set_room_context`` \u2014 a room's\npurpose/notes/routing settings, the empty record (all fields \"\") for a room with no\n``room.context_set`` event yet.",
+        "properties": {
+          "purpose": {
+            "title": "Purpose",
+            "type": "string"
+          },
+          "notes": {
+            "title": "Notes",
+            "type": "string"
+          },
+          "routing": {
+            "title": "Routing",
+            "type": "string"
+          },
+          "lead_member_id": {
+            "title": "Lead Member Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "purpose",
+          "notes",
+          "routing",
+          "lead_member_id"
+        ],
+        "title": "RoomContext",
         "type": "object"
       },
       "RoomDriverStatus": {
