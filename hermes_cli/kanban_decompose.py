@@ -459,21 +459,10 @@ def decompose_task(
     return _apply_fanout(task_id, parsed, routing, audit_author)
 
 
-#: Per-run bookkeeping events, never a board decision. ``gateway/session_kanban.py``
-#: appends ``worker_bound``/``owner_admitted`` as a run starts and ALWAYS appends
-#: ``worker_result`` when it ends — including the very run that just wrote
-#: ``block_loop_detected`` mid-turn before exiting. ``kanban_db_dispatch.py`` adds
-#: ``claimed``/``spawned``/``heartbeat`` the same way. None of these represent a
-#: human or the board acting on the card; they are the dispatcher narrating its
-#: own process lifecycle and must never be read as "something moved this card on".
-_RUN_LIFECYCLE_EVENT_KINDS = frozenset({
-    "claimed", "spawned", "owner_admitted", "worker_bound", "heartbeat", "worker_result",
-})
-
-
 def list_triage_ids(*, tenant: Optional[str] = None) -> list[str]:
     """Return task ids currently in the triage column, EXCLUDING cards that
-    landed there via the unblock-loop breaker (``block_loop_detected``).
+    landed there via the unblock-loop breaker (``block_loop_detected``) and
+    haven't been unblocked since.
 
     Added 2026-10-22 (t_48b8d912). ``_route_block`` in kanban_db.py routes a
     card to ``triage`` at ``BLOCK_RECURRENCE_LIMIT`` purely to break an
@@ -492,54 +481,63 @@ def list_triage_ids(*, tenant: Optional[str] = None) -> list[str]:
     A card stuck on an approval/grant problem needs that problem fixed (or a
     human decision), not an LLM's best guess at a different task.
 
-    The most recent *substantive* ``task_events`` row is the signal: right
-    after ``_route_block`` writes ``block_loop_detected`` the card sits in
-    triage with that as its newest decision-relevant event, until something
-    else (a comment, an unblock, a manual promote) moves it on. A genuinely
-    fresh triage card's newest substantive event is ``created``/``commented``
-    /etc. — untouched by this.
-
     FIXED 2026-11-09 (t_42a8ab05, real incident t_982a6f2f on the tech
-    board): the original check used the literal last ``task_events`` row
+    board): the original check read the literal last ``task_events`` row
     (``ORDER BY id DESC LIMIT 1``), which assumed ``block_loop_detected``
     would still be it. It never is in production — every run, including the
     one that just wrote ``block_loop_detected``, ends by appending
-    ``worker_result`` (see ``_RUN_LIFECYCLE_EVENT_KINDS`` above), so the real
-    newest row for a just-loop-broken card is always ``worker_result``, not
-    ``block_loop_detected``. The exclusion was therefore a near-total no-op:
-    it only fired if nothing ever ran that card's dispatcher lifecycle again,
-    which does not happen. t_982a6f2f hit the loop breaker, its run ended
-    (appending ``worker_result`` as always), and three minutes later the
-    unprotected tick swept it into the decomposer anyway — fanning it into 4
-    child tasks and burying the still-unresolved
-    ``APPROVAL-REQUEST: create/dns_record`` decision inside a rewritten
-    child body. Fixed by skipping run-lifecycle bookkeeping kinds and asking
-    for the newest event that is NOT one of them, so a card whose last
-    *meaningful* event is ``block_loop_detected`` is excluded regardless of
-    how many bookkeeping rows the dispatcher appended afterward.
+    ``worker_result``, so the exclusion was a near-total no-op.
+
+    FIXED AGAIN 2026-12-31 (t_ad028575, real incident t_7043931e on the
+    default board, a Scott-approval-required "send email" gate). The
+    2026-11-09 fix replaced "literal last row" with "newest row that isn't
+    one of a fixed set of run-lifecycle bookkeeping kinds" — but that still
+    reads ANY later substantive event as "something moved this card on",
+    and periodic status comments are substantive too. ``approval-clock``
+    posts a "still waiting on Scott" comment on every pass over a parked
+    approval card; that ``commented`` event landed after
+    ``block_loop_detected`` and became the new "newest non-lifecycle event",
+    so the exclusion stopped matching. t_7043931e cycled block ->
+    (loop-detector) triage -> auto-decompose re-promote -> re-block twice
+    (runs #250, #251), each one re-confirming "still waiting", before being
+    caught by the board-triage-stranded audit.
+
+    Fixed by dropping the "newest substantive event" heuristic entirely and
+    asking a narrower, more direct question: has this card's most recent
+    ``block_loop_detected`` been followed by an ``unblocked`` event? If not,
+    it's still loop-parked on a human decision, no matter what bookkeeping
+    or status comments landed in between — a comment never un-sticks a card,
+    only a real unblock does.
 
     This only narrows the AUTOMATIC tick's candidate pool. A human can still
     force it via ``hermes kanban decompose <id>`` (calls ``decompose_task``
     directly, bypassing this list) if a loop-broken card genuinely does need
     re-specification.
     """
-    placeholders = ",".join("?" * len(_RUN_LIFECYCLE_EVENT_KINDS))
     with kbc.connect_closing() as conn:
         rows = kb.list_tasks(conn, status="triage", tenant=tenant, limit=1000)
         ids = []
         for row in rows:
-            event = conn.execute(
-                f"SELECT kind FROM task_events WHERE task_id = ? "
-                f"AND kind NOT IN ({placeholders}) "
-                "ORDER BY id DESC LIMIT 1",
-                (row.id, *_RUN_LIFECYCLE_EVENT_KINDS),
+            loop_row = conn.execute(
+                "SELECT MAX(id) AS id FROM task_events "
+                "WHERE task_id = ? AND kind = 'block_loop_detected'",
+                (row.id,),
             ).fetchone()
-            if event and event["kind"] == "block_loop_detected":
-                logger.debug(
-                    "kanban auto-decompose: skipping %s, triage via "
-                    "block_loop_detected (needs a human, not a rewrite)",
-                    row.id,
-                )
-                continue
+            loop_event_id = loop_row["id"] if loop_row else None
+            if loop_event_id is not None:
+                unblock_row = conn.execute(
+                    "SELECT MAX(id) AS id FROM task_events "
+                    "WHERE task_id = ? AND kind = 'unblocked'",
+                    (row.id,),
+                ).fetchone()
+                unblock_event_id = unblock_row["id"] if unblock_row else None
+                if unblock_event_id is None or unblock_event_id < loop_event_id:
+                    logger.debug(
+                        "kanban auto-decompose: skipping %s, triage via "
+                        "block_loop_detected with no unblock since (needs a "
+                        "human, not a rewrite)",
+                        row.id,
+                    )
+                    continue
             ids.append(row.id)
     return ids

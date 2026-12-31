@@ -319,3 +319,69 @@ def test_list_triage_ids_excludes_block_loop_detected_even_after_worker_result(k
     )
 
 
+def test_list_triage_ids_excludes_block_loop_detected_despite_later_comment(kanban_home):
+    """t_ad028575 (2026-12-31), real incident t_7043931e on the default board.
+
+    The 2026-11-09 fix (above) excluded run-lifecycle bookkeeping kinds, but
+    treated ANY other later event as "something moved this card on" -- and a
+    periodic status comment is exactly that kind of later event.
+    ``approval-clock`` posts a "still waiting on Scott" comment on every pass
+    over a parked approval card; that ``commented`` event landed after
+    ``block_loop_detected`` and became the new newest-non-lifecycle event,
+    so the old heuristic stopped matching and the auto-decompose tick swept
+    the card up, rewrote it, and re-promoted it -- twice (runs #250, #251),
+    each ending in the same re-block.
+
+    Fixed by asking a narrower question: is there an ``unblocked`` event
+    newer than the newest ``block_loop_detected``? A comment is not an
+    unblock, so this card must stay excluded no matter how many status
+    comments land on it while Scott hasn't answered.
+    """
+    with kbc.connect() as conn:
+        looped = kb.create_task(conn, title="stuck on approval", triage=True)
+        conn.execute(
+            "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
+            "VALUES (?, 249, 'block_loop_detected', '{}', strftime('%s','now'))",
+            (looped,),
+        )
+        conn.execute(
+            "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
+            "VALUES (?, 249, 'worker_result', '{\"exit_code\": 0}', strftime('%s','now'))",
+            (looped,),
+        )
+        # approval-clock's periodic "still waiting" status comment -- a real,
+        # substantive event, but not a board decision and not an unblock.
+        conn.execute(
+            "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
+            "VALUES (?, NULL, 'commented', '{\"author\": \"approval-clock\"}', strftime('%s','now'))",
+            (looped,),
+        )
+
+    ids = decomp.list_triage_ids()
+    assert looped not in ids, (
+        "block_loop_detected card must stay excluded even after a later "
+        "status comment -- only a real unblock should un-stick it"
+    )
+
+
+def test_list_triage_ids_includes_card_after_real_unblock_following_loop(kanban_home):
+    """A card that looped once but has since been genuinely unblocked (a
+    human decision landed) must not be stuck excluded forever -- the
+    exclusion tracks "no unblock since the last loop", not "ever looped"."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="was stuck, now resolved", triage=True)
+        conn.execute(
+            "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
+            "VALUES (?, NULL, 'block_loop_detected', '{}', strftime('%s','now'))",
+            (tid,),
+        )
+        conn.execute(
+            "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
+            "VALUES (?, NULL, 'unblocked', NULL, strftime('%s','now'))",
+            (tid,),
+        )
+
+    ids = decomp.list_triage_ids()
+    assert tid in ids, "an unblock after the last loop event must lift the exclusion"
+
+
